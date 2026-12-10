@@ -1,22 +1,23 @@
 #[cfg(feature = "ebpf")]
 pub mod kernel {
     use anyhow::Context;
-    use aya::maps::{HashMap as BpfHashMap, RingBuf};
+    use aya::maps::{HashMap as BpfHashMap, MapData, RingBuf};
     use aya::programs::Lsm;
-    use aya::{Bpf, Btf};
+    use aya::{Btf, Ebpf};
     use veto_crypto::{VetoEvent, VetoVerdict, VetoVerdictKey};
 
     pub struct KernelTransport {
-        pub bpf: Bpf,
+        pub ebpf: Ebpf,
     }
 
     impl KernelTransport {
         pub fn load_from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
-            let mut bpf = Bpf::load(bytes).context("failed to load eBPF ELF bytes")?;
-            let btf = Btf::from_sys_fs_btf().context("failed to read system BTF from /sys/kernel/btf/vmlinux")?;
+            let mut ebpf = Ebpf::load(bytes).context("failed to load eBPF ELF bytes")?;
+            let btf =
+                Btf::from_sys_fs().context("failed to read system BTF from /sys/kernel/btf/vmlinux")?;
 
             for hook in ["veto_bprm_check_security", "veto_socket_connect", "veto_file_open"] {
-                if let Some(prog) = bpf.program_mut(hook) {
+                if let Some(prog) = ebpf.program_mut(hook) {
                     if let Ok(lsm) = prog.try_into() {
                         let lsm: &mut Lsm = lsm;
                         lsm.load(hook, &btf)
@@ -27,12 +28,12 @@ pub mod kernel {
                 }
             }
 
-            Ok(Self { bpf })
+            Ok(Self { ebpf })
         }
 
-        pub fn take_ring_buf(&mut self) -> anyhow::Result<RingBuf<aya::maps::MapData>> {
+        pub fn take_ring_buf(&mut self) -> anyhow::Result<RingBuf<MapData>> {
             let map = self
-                .bpf
+                .ebpf
                 .take_map("veto_events")
                 .context("missing veto_events ringbuf map")?;
             RingBuf::try_from(map).context("failed to open veto_events as RingBuf")
@@ -40,9 +41,9 @@ pub mod kernel {
 
         pub fn verdicts_map(
             &mut self,
-        ) -> anyhow::Result<BpfHashMap<aya::maps::MapData, VetoVerdictKey, VetoVerdict>> {
+        ) -> anyhow::Result<BpfHashMap<&mut MapData, VetoVerdictKey, VetoVerdict>> {
             let map = self
-                .bpf
+                .ebpf
                 .map_mut("veto_verdicts")
                 .context("missing veto_verdicts hash map")?;
             BpfHashMap::try_from(map).context("failed to open veto_verdicts as HashMap")
