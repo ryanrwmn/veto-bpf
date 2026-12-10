@@ -6,11 +6,21 @@ pub mod kernel {
     use aya::{Btf, Ebpf};
     use veto_crypto::{VetoEvent, VetoVerdict, VetoVerdictKey};
 
-    // SAFETY: VetoVerdictKey is #[repr(C)], Copy, 'static, and 8-byte aligned with no padding.
-    unsafe impl aya::Pod for VetoVerdictKey {}
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct KernelVerdictKey(pub VetoVerdictKey);
 
-    // SAFETY: VetoVerdict is #[repr(C)], Copy, 'static, and 64-byte aligned with explicit _pad0 bytes.
-    unsafe impl aya::Pod for VetoVerdict {}
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct KernelVerdict(pub VetoVerdict);
+
+    // SAFETY: KernelVerdictKey is defined in this crate, #[repr(C)], Copy, 'static,
+    // and 8-byte aligned with zero padding bytes.
+    unsafe impl aya::Pod for KernelVerdictKey {}
+
+    // SAFETY: KernelVerdict is defined in this crate, #[repr(C)], Copy, 'static,
+    // and 64-byte aligned with explicit _pad0 bytes matching VetoVerdict.
+    unsafe impl aya::Pod for KernelVerdict {}
 
     pub struct KernelTransport {
         pub ebpf: Ebpf,
@@ -48,7 +58,7 @@ pub mod kernel {
 
         pub fn verdicts_map(
             &mut self,
-        ) -> anyhow::Result<BpfHashMap<&mut MapData, VetoVerdictKey, VetoVerdict>> {
+        ) -> anyhow::Result<BpfHashMap<&mut MapData, KernelVerdictKey, KernelVerdict>> {
             let map = self
                 .ebpf
                 .map_mut("veto_verdicts")
