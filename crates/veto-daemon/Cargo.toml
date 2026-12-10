@@ -1,0 +1,8 @@
+[package]
+name = "veto-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+veto-crypto = { path = "../veto-crypto" }
