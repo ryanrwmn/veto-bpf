@@ -65,11 +65,37 @@ pub mod kernel {
                 .context("missing veto_verdicts hash map")?;
             BpfHashMap::try_from(map).context("failed to open veto_verdicts as HashMap")
         }
+
+        pub fn write_verdict(&mut self, verdict: VetoVerdict) -> anyhow::Result<()> {
+            let mut map = self.verdicts_map()?;
+            let key = KernelVerdictKey(VetoVerdictKey {
+                event_id: verdict.event_id,
+            });
+            map.insert(key, KernelVerdict(verdict), 0)
+                .context("failed to insert verdict into veto_verdicts map")?;
+            Ok(())
+        }
     }
 
     pub fn event_from_ring_slice(data: &[u8]) -> anyhow::Result<VetoEvent> {
         let ev: &VetoEvent = bytemuck::try_from_bytes(data)
             .map_err(|e| anyhow::anyhow!("invalid VetoEvent ringbuf frame: {e}"))?;
         Ok(*ev)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use bytemuck::Zeroable;
+
+        #[test]
+        fn decodes_valid_veto_event_ringbuf_frame() {
+            let mut ev = VetoEvent::zeroed();
+            ev.event_id = 99;
+            ev.pid = 777;
+            let raw = bytemuck::bytes_of(&ev);
+            let decoded = event_from_ring_slice(raw).expect("valid 248-byte event frame");
+            assert_eq!(decoded, ev);
+        }
     }
 }
