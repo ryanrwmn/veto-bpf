@@ -215,3 +215,26 @@ mod tests {
         assert!(verify_digest(&pk, &rec2.signing_digest, &rec2.signature));
     }
 }
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct DaemonPolicyConfig {
+    pub denied_paths: Vec<String>,
+    pub hitl_bprm_check: bool,
+}
+
+impl DaemonPolicyConfig {
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(raw)
+    }
+
+    pub fn into_policy_engine(self) -> PolicyEngine {
+        let mut engine = PolicyEngine::default();
+        for path in self.denied_paths {
+            engine.denied_paths.insert(path);
+        }
+        if self.hitl_bprm_check {
+            engine.hitl_required_hooks.insert(VetoHookType::BprmCheck as u32);
+        }
+        engine
+    }
+}
