@@ -1,3 +1,4 @@
+mod ebpf_loader;
 use tracing::{info, Level};
 use veto_crypto::{generate_keypair, VetoHookType};
 use veto_daemon::{PolicyEngine, VetoAuditCoordinator};
