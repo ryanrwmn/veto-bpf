@@ -89,7 +89,7 @@ const _: () = {
     assert!(offset_of!(VetoEvent, payload_digest) == 56);
     assert!(offset_of!(VetoEvent, dst_addr) == 88);
     assert!(offset_of!(VetoEvent, comm) == 104);
-    assert!(offsetof!(VetoEvent, target_path) == 120);
+    assert!(offset_of!(VetoEvent, target_path) == 120);
 
     assert!(size_of::<VetoVerdictKey>() == 8);
     assert!(align_of::<VetoVerdictKey>() == 8);
@@ -120,8 +120,6 @@ pub enum CryptoError {
     MalformedPublicKey,
     #[error("malformed secret key bytes")]
     MalformedSecretKey,
-    #[error("malformed signature bytes")]
-    MalformedSignature,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,8 +181,6 @@ impl AttestationSignature {
         }
         let mut arr = [0u8; SLH_DSA_SHA2_128S_SIG_LEN];
         arr.copy_from_slice(bytes);
-        let _ = slh_dsa_sha2_128s::Signature::try_from_bytes(&arr)
-            .map_err(|_| CryptoError::MalformedSignature)?;
         Ok(Self(arr))
     }
 
@@ -260,10 +256,10 @@ pub fn sign_digest(
 ) -> Result<AttestationSignature, CryptoError> {
     let private_key = slh_dsa_sha2_128s::PrivateKey::try_from_bytes(&sk.0)
         .map_err(|_| CryptoError::MalformedSecretKey)?;
-    let sig = private_key
+    let sig_bytes = private_key
         .try_sign(digest, HITL_SIGNATURE_CONTEXT, hedged)
         .map_err(|_| CryptoError::SigningFailed)?;
-    Ok(AttestationSignature(sig.into_bytes()))
+    Ok(AttestationSignature(sig_bytes))
 }
 
 pub fn verify_digest(
@@ -274,10 +270,7 @@ pub fn verify_digest(
     let Ok(public_key) = slh_dsa_sha2_128s::PublicKey::try_from_bytes(&pk.0) else {
         return false;
     };
-    let Ok(sig) = slh_dsa_sha2_128s::Signature::try_from_bytes(signature.as_bytes()) else {
-        return false;
-    };
-    public_key.verify(digest, &sig, HITL_SIGNATURE_CONTEXT)
+    public_key.verify(digest, signature.as_bytes(), HITL_SIGNATURE_CONTEXT)
 }
 
 pub fn build_verdict(
