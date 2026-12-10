@@ -238,3 +238,20 @@ impl DaemonPolicyConfig {
         engine
     }
 }
+
+#[cfg(test)]
+mod toml_policy_tests {
+    use super::*;
+
+    #[test]
+    fn parses_toml_policy_and_builds_engine() {
+        let raw = r#"
+denied_paths = ["/etc/shadow", "/root/.ssh/id_ed25519"]
+hitl_bprm_check = true
+"#;
+        let cfg = DaemonPolicyConfig::from_toml_str(raw).expect("valid TOML config");
+        let engine = cfg.into_policy_engine();
+        assert!(engine.denied_paths.contains("/etc/shadow"));
+        assert!(engine.hitl_required_hooks.contains(&(VetoHookType::BprmCheck as u32)));
+    }
+}
