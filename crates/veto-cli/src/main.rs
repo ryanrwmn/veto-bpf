@@ -4,6 +4,7 @@ use veto_crypto::{
     generate_keypair, verify_digest, VetoAction, VetoEvent, VetoHookType, VETO_TARGET_PATH_LEN,
 };
 use veto_daemon::{PolicyEngine, VetoAuditCoordinator};
+use veto_merkle::verify_inclusion_proof;
 
 #[derive(Parser)]
 #[command(name = "veto-cli", about = "Veto-BPF attestation and Merkle audit CLI")]
@@ -48,7 +49,7 @@ impl From<HitlDecisionArg> for VetoAction {
 enum Commands {
     /// Generate an SLH-DSA-SHA2-128s attestation keypair and print byte lengths
     Keygen,
-    /// Evaluate a sample event, sign a verdict, and verify RFC 6962 inclusion proof
+    /// Evaluate a single sample event, sign a verdict, and verify RFC 6962 inclusion proof
     Simulate {
         #[arg(long, default_value_t = 1)]
         event_id: u64,
@@ -61,6 +62,25 @@ enum Commands {
         #[arg(long, value_enum)]
         hitl_decision: Option<HitlDecisionArg>,
     },
+    /// Simulate multiple events to exercise non-empty RFC 6962 inclusion proofs
+    BatchSimulate {
+        #[arg(long, default_value_t = 4)]
+        count: u64,
+    },
+}
+
+fn build_sample_event(event_id: u64, hook: VetoHookType, target: &str) -> VetoEvent {
+    let mut ev = VetoEvent::zeroed();
+    ev.event_id = event_id;
+    ev.pid = 4242 + event_id as u32;
+    ev.tid = ev.pid;
+    ev.uid = 1000;
+    ev.gid = 1000;
+    ev.hook_type = hook as u32;
+    let bytes = target.as_bytes();
+    let copy_len = bytes.len().min(VETO_TARGET_PATH_LEN - 1);
+    ev.target_path[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    ev
 }
 
 fn main() -> anyhow::Result<()> {
@@ -91,30 +111,62 @@ fn main() -> anyhow::Result<()> {
             policy.hitl_required_hooks.insert(VetoHookType::BprmCheck as u32);
 
             let mut coord = VetoAuditCoordinator::new(pk, sk, policy, false);
-
-            let mut ev = VetoEvent::zeroed();
-            ev.event_id = event_id;
-            ev.pid = 4242;
-            ev.tid = 4242;
-            ev.uid = 1000;
-            ev.gid = 1000;
-            ev.hook_type = VetoHookType::from(hook) as u32;
-            let bytes = target.as_bytes();
-            let copy_len = bytes.len().min(VETO_TARGET_PATH_LEN - 1);
-            ev.target_path[..copy_len].copy_from_slice(&bytes[..copy_len]);
-
+            let ev = build_sample_event(event_id, hook.into(), &target);
             let rec = coord.process_event(ev, hitl_decision.map(Into::into))?;
             let sig_ok = verify_digest(&pk, &rec.signing_digest, &rec.signature);
+
+            let leaf_hash = coord
+                .merkle_log()
+                .leaf_hash(rec.leaf_index)
+                .ok_or_else(|| anyhow::anyhow!("missing leaf hash"))?;
+            let proof_ok = verify_inclusion_proof(&leaf_hash, &rec.proof, &rec.sth.root_hash);
+
             println!(
-                "event_id={} leaf={} action={} reason={} sig_valid={} tree_size={} proof_len={}",
+                "event_id={} leaf={} action={} reason={} sig_valid={} proof_valid={} tree_size={} proof_len={}",
                 rec.event.event_id,
                 rec.leaf_index,
                 rec.verdict.action,
                 rec.verdict.reason_code,
                 sig_ok,
+                proof_ok,
                 rec.sth.tree_size,
                 rec.proof.audit_path.len()
             );
+        }
+        Commands::BatchSimulate { count } => {
+            let (pk, sk) = generate_keypair().map_err(|e| anyhow::anyhow!(e))?;
+            let mut policy = PolicyEngine::default();
+            policy.denied_paths.insert("/etc/shadow".to_string());
+            policy.hitl_required_hooks.insert(VetoHookType::BprmCheck as u32);
+
+            let mut coord = VetoAuditCoordinator::new(pk, sk, policy, false);
+            let total = count.max(1);
+
+            for id in 1..=total {
+                let (hook, path, hitl) = match id % 3 {
+                    1 => (VetoHookType::BprmCheck, "/usr/bin/python3", Some(VetoAction::Allow)),
+                    2 => (VetoHookType::FileOpen, "/etc/shadow", None),
+                    _ => (VetoHookType::SocketConnect, "/dev/tcp/10.0.0.5/443", None),
+                };
+                let ev = build_sample_event(id, hook, path);
+                let rec = coord.process_event(ev, hitl)?;
+                let sig_ok = verify_digest(&pk, &rec.signing_digest, &rec.signature);
+                let leaf_hash = coord
+                    .merkle_log()
+                    .leaf_hash(rec.leaf_index)
+                    .ok_or_else(|| anyhow::anyhow!("missing leaf hash"))?;
+                let proof_ok = verify_inclusion_proof(&leaf_hash, &rec.proof, &rec.sth.root_hash);
+                println!(
+                    "event_id={} leaf={} action={} sig_valid={} proof_valid={} tree_size={} proof_len={}",
+                    rec.event.event_id,
+                    rec.leaf_index,
+                    rec.verdict.action,
+                    sig_ok,
+                    proof_ok,
+                    rec.sth.tree_size,
+                    rec.proof.audit_path.len()
+                );
+            }
         }
     }
 
