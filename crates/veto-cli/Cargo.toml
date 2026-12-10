@@ -5,4 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
 veto-crypto = { path = "../veto-crypto" }
+veto-daemon = { path = "../veto-daemon" }
+veto-merkle = { path = "../veto-merkle" }
