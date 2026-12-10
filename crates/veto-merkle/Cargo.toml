@@ -1,0 +1,11 @@
+[package]
+name = "veto-merkle"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+veto-crypto = { path = "../veto-crypto" }
