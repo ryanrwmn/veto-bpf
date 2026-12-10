@@ -6,6 +6,12 @@ pub mod kernel {
     use aya::{Btf, Ebpf};
     use veto_crypto::{VetoEvent, VetoVerdict, VetoVerdictKey};
 
+    // SAFETY: VetoVerdictKey is #[repr(C)], Copy, 'static, and 8-byte aligned with no padding.
+    unsafe impl aya::Pod for VetoVerdictKey {}
+
+    // SAFETY: VetoVerdict is #[repr(C)], Copy, 'static, and 64-byte aligned with explicit _pad0 bytes.
+    unsafe impl aya::Pod for VetoVerdict {}
+
     pub struct KernelTransport {
         pub ebpf: Ebpf,
     }
@@ -13,6 +19,7 @@ pub mod kernel {
     impl KernelTransport {
         pub fn load_from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
             let mut ebpf = Ebpf::load(bytes).context("failed to load eBPF ELF bytes")?;
+            let _ = aya_log::EbpfLogger::init(&mut ebpf);
             let btf =
                 Btf::from_sys_fs().context("failed to read system BTF from /sys/kernel/btf/vmlinux")?;
 
