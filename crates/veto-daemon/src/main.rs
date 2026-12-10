@@ -1,11 +1,11 @@
-use tracing::info;
+use tracing::{info, Level};
 use veto_crypto::{generate_keypair, VetoHookType};
 use veto_daemon::{PolicyEngine, VetoAuditCoordinator};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter("info")
+        .with_max_level(Level::INFO)
         .init();
 
     let (pk, sk) = generate_keypair().map_err(|e| anyhow::anyhow!(e))?;
