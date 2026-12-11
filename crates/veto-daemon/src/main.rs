@@ -34,7 +34,19 @@ fn try_init_ebpf_transport(
         match std::fs::read(path) {
             Ok(bytes) => match ebpf_loader::kernel::KernelTransport::load_from_bytes(&bytes) {
                 Ok(mut transport) => {
-                    let ring_ok = transport.take_ring_buf().is_ok();
+                    let (ring_ok, drained_count) = match transport.take_ring_buf() {
+                        Ok(mut ring_buf) => {
+                            let drained = ebpf_loader::kernel::drain_ring_buf(
+                                &mut transport,
+                                &mut ring_buf,
+                                coordinator,
+                                None,
+                            )
+                            .unwrap_or(0);
+                            (true, drained)
+                        }
+                        Err(_) => (false, 0),
+                    };
                     let proc_ok = ebpf_loader::kernel::process_ring_event(
                         &mut transport,
                         coordinator,
@@ -44,8 +56,8 @@ fn try_init_ebpf_transport(
                     .is_ok();
                     let write_ok = transport.write_verdict(_verdict.0).is_ok();
                     info!(
-                        "loaded ebpf object {} (ringbuf={}, process_ok={}, verdicts_map={})",
-                        path, ring_ok, proc_ok, write_ok
+                        "loaded ebpf object {} (ringbuf={}, drained={}, process_ok={}, verdicts_map={})",
+                        path, ring_ok, drained_count, proc_ok, write_ok
                     );
                 }
                 Err(err) => {
