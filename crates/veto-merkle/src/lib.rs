@@ -382,4 +382,39 @@ mod consistency_tests {
             &raw_leaves,
         ));
     }
+
+    #[test]
+    fn consistency_proof_rejects_tampered_root_and_invalid_ranges() {
+        let mut log = Rfc6962MerkleLog::new();
+        let idx1 = log.append_raw(b"ev-1");
+        let idx2 = log.append_raw(b"ev-2");
+        let sth1 = log.signed_tree_head();
+
+        let idx3 = log.append_raw(b"ev-3");
+        let idx4 = log.append_raw(b"ev-4");
+        let sth2 = log.signed_tree_head();
+
+        let proof = log.consistency_proof(2, 4).expect("valid consistency proof");
+        let raw_leaves = vec![
+            log.leaf_hash(idx1).expect("leaf 1 hash"),
+            log.leaf_hash(idx2).expect("leaf 2 hash"),
+            log.leaf_hash(idx3).expect("leaf 3 hash"),
+            log.leaf_hash(idx4).expect("leaf 4 hash"),
+        ];
+
+        let mut tampered_root = sth1.root_hash;
+        tampered_root[0] ^= 0xff;
+        assert!(!verify_consistency_proof(
+            2,
+            4,
+            &tampered_root,
+            &sth2.root_hash,
+            &proof,
+            &raw_leaves,
+        ));
+
+        assert!(log.consistency_proof(3, 2).is_err());
+        assert!(log.consistency_proof(0, 2).is_err());
+        assert!(log.consistency_proof(2, 5).is_err());
+    }
 }
