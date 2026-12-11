@@ -66,6 +66,8 @@ enum Commands {
     BatchSimulate {
         #[arg(long, default_value_t = 4)]
         count: u64,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -133,7 +135,7 @@ fn main() -> anyhow::Result<()> {
                 rec.proof.audit_path.len()
             );
         }
-        Commands::BatchSimulate { count } => {
+        Commands::BatchSimulate { count, json } => {
             let (pk, sk) = generate_keypair().map_err(|e| anyhow::anyhow!(e))?;
             let mut policy = PolicyEngine::default();
             policy.denied_paths.insert("/etc/shadow".to_string());
@@ -160,16 +162,29 @@ fn main() -> anyhow::Result<()> {
                 if rec.sth.tree_size == 2 {
                     first_sth = Some(rec.sth.clone());
                 }
-                println!(
-                    "event_id={} leaf={} action={} sig_valid={} proof_valid={} tree_size={} proof_len={}",
-                    rec.event.event_id,
-                    rec.leaf_index,
-                    rec.verdict.action,
-                    sig_ok,
-                    proof_ok,
-                    rec.sth.tree_size,
-                    rec.proof.audit_path.len()
-                );
+                if json {
+                    println!(
+                        "{{\"type\":\"event\",\"event_id\":{},\"leaf_index\":{},\"action\":{},\"sig_valid\":{},\"proof_valid\":{},\"tree_size\":{},\"proof_len\":{}}}",
+                        rec.event.event_id,
+                        rec.leaf_index,
+                        rec.verdict.action,
+                        sig_ok,
+                        proof_ok,
+                        rec.sth.tree_size,
+                        rec.proof.audit_path.len()
+                    );
+                } else {
+                    println!(
+                        "event_id={} leaf={} action={} sig_valid={} proof_valid={} tree_size={} proof_len={}",
+                        rec.event.event_id,
+                        rec.leaf_index,
+                        rec.verdict.action,
+                        sig_ok,
+                        proof_ok,
+                        rec.sth.tree_size,
+                        rec.proof.audit_path.len()
+                    );
+                }
             }
 
             if let Some(sth1) = first_sth {
@@ -195,10 +210,17 @@ fn main() -> anyhow::Result<()> {
                     &cproof,
                     &raw_leaves,
                 );
-                println!(
-                    "consistency_check first_size={} second_size={} consistent={}",
-                    first_sz, second_sz, c_ok
-                );
+                if json {
+                    println!(
+                        "{{\"type\":\"consistency\",\"first_size\":{},\"second_size\":{},\"consistent\":{}}}",
+                        first_sz, second_sz, c_ok
+                    );
+                } else {
+                    println!(
+                        "consistency_check first_size={} second_size={} consistent={}",
+                        first_sz, second_sz, c_ok
+                    );
+                }
             }
         }
     }
