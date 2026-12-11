@@ -1,4 +1,5 @@
 mod tui;
+mod verify;
 
 use bytemuck::Zeroable;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -76,6 +77,11 @@ enum Commands {
         /// Connect to a running veto-daemon Unix socket (e.g. /tmp/veto-bpf.sock)
         #[arg(long)]
         connect: Option<String>,
+    },
+    /// Verify an exported JSONL audit bundle and its final RFC 6962 STH checkpoint
+    VerifyAudit {
+        /// Path to exported JSONL file (e.g. veto-audit.jsonl)
+        path: std::path::PathBuf,
     },
 }
 
@@ -233,6 +239,9 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::Tui { connect } => {
             tui::run_tui(connect.as_deref())?;
+        }
+        Commands::VerifyAudit { path } => {
+            verify::run_verify_audit(&path)?;
         }
     }
 
