@@ -334,7 +334,10 @@ impl Rfc6962MerkleLog {
         second_size: usize,
     ) -> Result<ConsistencyProof, MerkleError> {
         if first_size == 0 || first_size > second_size || second_size > self.leaf_hashes.len() {
-            return Err(MerkleError::IndexOutOfBounds { index: second_size });
+            return Err(MerkleError::IndexOutOfBounds {
+                index: second_size,
+                tree_size: self.leaf_hashes.len(),
+            });
         }
         let mut path = Vec::new();
         if first_size < second_size {
@@ -345,5 +348,33 @@ impl Rfc6962MerkleLog {
             second_size,
             consistency_path: path,
         })
+    }
+}
+
+#[cfg(test)]
+mod consistency_tests {
+    use super::*;
+
+    #[test]
+    fn consistency_proof_verifies_prefix_root() {
+        let mut log = Rfc6962MerkleLog::new();
+        let l1 = log.append_leaf(b"ev-1");
+        let l2 = log.append_leaf(b"ev-2");
+        let sth1 = log.signed_tree_head();
+
+        let l3 = log.append_leaf(b"ev-3");
+        let l4 = log.append_leaf(b"ev-4");
+        let sth2 = log.signed_tree_head();
+
+        let proof = log.consistency_proof(2, 4).expect("valid consistency proof");
+        let raw_leaves = vec![l1, l2, l3, l4];
+        assert!(verify_consistency_proof(
+            2,
+            4,
+            &sth1.root_hash,
+            &sth2.root_hash,
+            &proof,
+            &raw_leaves,
+        ));
     }
 }
