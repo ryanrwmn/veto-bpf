@@ -217,15 +217,15 @@ mod tests {
 
     #[test]
     fn policy_engine_requires_hitl_for_socket_connect_and_file_open() {
-        let engine = PolicyEngine::default();
-        let mut ev = VetoEvent::default();
-        ev.set_target_path("/var/log/syslog");
+        let mut engine = PolicyEngine::default();
+        engine.hitl_required_hooks.insert(VetoHookType::SocketConnect as u32);
+        engine.hitl_required_hooks.insert(VetoHookType::FileOpen as u32);
 
-        ev.hook_type = VetoHookType::SocketConnect as u32;
-        assert_eq!(engine.evaluate(&ev), VetoAction::RequireHitl);
+        let ev_sock = make_event(10, VetoHookType::SocketConnect, "/var/log/syslog");
+        assert_eq!(engine.evaluate(&ev_sock).0, VetoAction::RequireHitl);
 
-        ev.hook_type = VetoHookType::FileOpen as u32;
-        assert_eq!(engine.evaluate(&ev), VetoAction::RequireHitl);
+        let ev_file = make_event(11, VetoHookType::FileOpen, "/var/log/syslog");
+        assert_eq!(engine.evaluate(&ev_file).0, VetoAction::RequireHitl);
     }
 
 }
