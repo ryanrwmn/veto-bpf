@@ -174,10 +174,12 @@ fn main() -> anyhow::Result<()> {
 
             if let Some(sth1) = first_sth {
                 let sth2 = coord.merkle_log().signed_tree_head();
+                let first_sz = usize::try_from(sth1.tree_size)?;
+                let second_sz = usize::try_from(sth2.tree_size)?;
                 let cproof = coord
                     .merkle_log()
-                    .consistency_proof(sth1.tree_size, sth2.tree_size)?;
-                let raw_leaves: Vec<_> = (0..sth2.tree_size)
+                    .consistency_proof(first_sz, second_sz)?;
+                let raw_leaves: Vec<_> = (0..second_sz)
                     .map(|i| {
                         coord
                             .merkle_log()
@@ -186,8 +188,8 @@ fn main() -> anyhow::Result<()> {
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let c_ok = verify_consistency_proof(
-                    sth1.tree_size,
-                    sth2.tree_size,
+                    first_sz,
+                    second_sz,
                     &sth1.root_hash,
                     &sth2.root_hash,
                     &cproof,
@@ -195,7 +197,7 @@ fn main() -> anyhow::Result<()> {
                 );
                 println!(
                     "consistency_check first_size={} second_size={} consistent={}",
-                    sth1.tree_size, sth2.tree_size, c_ok
+                    first_sz, second_sz, c_ok
                 );
             }
         }
