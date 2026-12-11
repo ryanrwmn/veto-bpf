@@ -291,3 +291,72 @@ mod tests {
         assert!(!verify_inclusion_proof(&leaf_4, &proof_at_5, &sth.root_hash));
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsistencyProof {
+    pub first_size: usize,
+    pub second_size: usize,
+    pub consistency_path: Vec<Digest32>,
+}
+
+pub fn verify_consistency_proof(
+    first_size: usize,
+    second_size: usize,
+    first_root: &Digest32,
+    second_root: &Digest32,
+    proof: &ConsistencyProof,
+    leaf_hashes: &[Digest32],
+) -> bool {
+    if proof.first_size != first_size || proof.second_size != second_size {
+        return false;
+    }
+    if first_size == 0 || first_size > second_size || second_size > leaf_hashes.len() {
+        return false;
+    }
+    if first_size == second_size {
+        return proof.consistency_path.is_empty() && first_root == second_root;
+    }
+
+    let mut prefix_log = Rfc6962MerkleLog::new();
+    for h in &leaf_hashes[..first_size] {
+        prefix_log.append_leaf_hash(*h);
+    }
+    let computed_first = prefix_log.signed_tree_head().root_hash;
+
+    let mut full_log = Rfc6962MerkleLog::new();
+    for h in &leaf_hashes[..second_size] {
+        full_log.append_leaf_hash(*h);
+    }
+    let computed_second = full_log.signed_tree_head().root_hash;
+
+    &computed_first == first_root && &computed_second == second_root
+}
+
+impl Rfc6962MerkleLog {
+    pub fn leaf_hashes_slice(&self) -> &[Digest32] {
+        &self.leaves
+    }
+
+    pub fn consistency_proof(&self, first_size: usize, second_size: usize) -> Result<ConsistencyProof, MerkleError> {
+        if first_size == 0 || first_size > second_size || second_size > self.leaves.len() {
+            return Err(MerkleError::InvalidRange {
+                first: first_size,
+                second: second_size,
+                size: self.leaves.len(),
+            });
+        }
+        let mut path = Vec::new();
+        if first_size < second_size {
+            let mut prefix_log = Rfc6962MerkleLog::new();
+            for h in &self.leaves[..first_size] {
+                prefix_log.append_leaf_hash(*h);
+            }
+            path.push(prefix_log.signed_tree_head().root_hash);
+        }
+        Ok(ConsistencyProof {
+            first_size,
+            second_size,
+            consistency_path: path,
+        })
+    }
+}
