@@ -75,6 +75,23 @@ pub mod kernel {
                 .context("failed to insert verdict into veto_verdicts map")?;
             Ok(())
         }
+
+        pub fn monitored_cgroups_map(
+            &mut self,
+        ) -> anyhow::Result<BpfHashMap<&mut MapData, u64, u8>> {
+            let map = self
+                .ebpf
+                .map_mut("monitored_cgroups")
+                .context("missing monitored_cgroups hash map")?;
+            BpfHashMap::try_from(map).context("failed to open monitored_cgroups as HashMap")
+        }
+
+        pub fn add_monitored_cgroup(&mut self, cgroup_id: u64) -> anyhow::Result<()> {
+            let mut map = self.monitored_cgroups_map()?;
+            map.insert(cgroup_id, 1u8, 0)
+                .with_context(|| format!("failed to insert cgroup_id {cgroup_id} into monitored_cgroups"))?;
+            Ok(())
+        }
     }
 
     pub fn drain_ring_buf(
