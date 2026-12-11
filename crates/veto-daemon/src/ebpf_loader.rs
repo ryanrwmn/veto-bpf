@@ -125,7 +125,6 @@ pub mod kernel {
             ev.pid = 1337;
             let path = b"/etc/shadow";
             ev.target_path[..path.len()].copy_from_slice(path);
-            ev.target_path_len = path.len() as u32;
 
             let decoded = event_from_ring_slice(bytemuck::bytes_of(&ev)).expect("decode event");
             let (pk, sk) = generate_keypair().expect("keygen");
