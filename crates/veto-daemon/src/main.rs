@@ -5,7 +5,7 @@ use veto_crypto::{generate_keypair, VetoHookType};
 use veto_daemon::{PolicyEngine, VetoAuditCoordinator};
 
 #[cfg(feature = "ebpf")]
-fn log_ebpf_transport_readiness() {
+fn try_init_ebpf_transport(ebpf_obj_path: Option<&str>) {
     use bytemuck::Zeroable;
     use veto_crypto::{VetoAction, VetoEvent, VetoVerdict, VetoVerdictKey};
     use veto_merkle::Digest32;
@@ -25,6 +25,38 @@ fn log_ebpf_transport_readiness() {
         "ebpf kernel transport types ready (sample ringbuf decode ok: {})",
         decoded.is_ok()
     );
+
+    if let Some(path) = ebpf_obj_path {
+        match std::fs::read(path) {
+            Ok(bytes) => match ebpf_loader::kernel::KernelTransport::load_from_bytes(&bytes) {
+                Ok(mut transport) => {
+                    let ring_ok = transport.take_ring_buf().is_ok();
+                    let write_ok = transport.write_verdict(_verdict.0).is_ok();
+                    info!(
+                        "loaded ebpf object {} (ringbuf={}, verdicts_map={})",
+                        path, ring_ok, write_ok
+                    );
+                }
+                Err(err) => {
+                    info!("ebpf object {} load skipped/failed: {}", path, err);
+                }
+            },
+            Err(err) => {
+                info!("could not read ebpf object {}: {}", path, err);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ebpf")]
+fn parse_ebpf_obj_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--ebpf-obj" {
+            return args.next();
+        }
+    }
+    None
 }
 
 #[tokio::main]
@@ -34,7 +66,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     #[cfg(feature = "ebpf")]
-    log_ebpf_transport_readiness();
+    {
+        let ebpf_path = parse_ebpf_obj_arg();
+        try_init_ebpf_transport(ebpf_path.as_deref());
+    }
 
     let (pk, sk) = generate_keypair().map_err(|e| anyhow::anyhow!(e))?;
     let mut policy = PolicyEngine::default();
