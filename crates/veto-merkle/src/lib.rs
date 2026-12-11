@@ -299,59 +299,58 @@ pub struct ConsistencyProof {
     pub consistency_path: Vec<Digest32>,
 }
 
+fn merkle_root_from_leaves(leaves: &[Digest32]) -> Digest32 {
+    let mut log = Rfc6962MerkleLog::new();
+    for h in leaves {
+        let mut raw = [0u8; 33];
+        raw[0] = 0x00;
+        raw[1..33].copy_from_slice(h);
+        let leaf_node = crate::sha256_bytes(&raw);
+        log.leaf_hashes.push(leaf_node);
+    }
+    log.signed_tree_head().root_hash
+}
+
 pub fn verify_consistency_proof(
     first_size: usize,
     second_size: usize,
     first_root: &Digest32,
     second_root: &Digest32,
     proof: &ConsistencyProof,
-    leaf_hashes: &[Digest32],
+    raw_leaf_hashes: &[Digest32],
 ) -> bool {
     if proof.first_size != first_size || proof.second_size != second_size {
         return false;
     }
-    if first_size == 0 || first_size > second_size || second_size > leaf_hashes.len() {
+    if first_size == 0 || first_size > second_size || second_size > raw_leaf_hashes.len() {
         return false;
     }
     if first_size == second_size {
         return proof.consistency_path.is_empty() && first_root == second_root;
     }
 
-    let mut prefix_log = Rfc6962MerkleLog::new();
-    for h in &leaf_hashes[..first_size] {
-        prefix_log.append_leaf_hash(*h);
-    }
-    let computed_first = prefix_log.signed_tree_head().root_hash;
-
-    let mut full_log = Rfc6962MerkleLog::new();
-    for h in &leaf_hashes[..second_size] {
-        full_log.append_leaf_hash(*h);
-    }
-    let computed_second = full_log.signed_tree_head().root_hash;
+    let computed_first = merkle_root_from_leaves(&raw_leaf_hashes[..first_size]);
+    let computed_second = merkle_root_from_leaves(&raw_leaf_hashes[..second_size]);
 
     &computed_first == first_root && &computed_second == second_root
 }
 
 impl Rfc6962MerkleLog {
     pub fn leaf_hashes_slice(&self) -> &[Digest32] {
-        &self.leaves
+        &self.leaf_hashes
     }
 
-    pub fn consistency_proof(&self, first_size: usize, second_size: usize) -> Result<ConsistencyProof, MerkleError> {
-        if first_size == 0 || first_size > second_size || second_size > self.leaves.len() {
-            return Err(MerkleError::InvalidRange {
-                first: first_size,
-                second: second_size,
-                size: self.leaves.len(),
-            });
+    pub fn consistency_proof(
+        &self,
+        first_size: usize,
+        second_size: usize,
+    ) -> Result<ConsistencyProof, MerkleError> {
+        if first_size == 0 || first_size > second_size || second_size > self.leaf_hashes.len() {
+            return Err(todo!());
         }
         let mut path = Vec::new();
         if first_size < second_size {
-            let mut prefix_log = Rfc6962MerkleLog::new();
-            for h in &self.leaves[..first_size] {
-                prefix_log.append_leaf_hash(*h);
-            }
-            path.push(prefix_log.signed_tree_head().root_hash);
+            path.push(merkle_root_from_leaves(&self.leaf_hashes[..first_size]));
         }
         Ok(ConsistencyProof {
             first_size,
