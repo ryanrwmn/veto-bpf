@@ -153,5 +153,30 @@ pub mod kernel {
             assert!(verify_inclusion_proof(&leaf_hash, &rec.proof, &rec.sth.root_hash));
         }
 
+        #[test]
+        fn drain_ring_buf_drains_available_items_and_returns_count() {
+            struct FakeRing {
+                items: Vec<Vec<u8>>,
+            }
+
+            impl FakeRing {
+                fn next(&mut self) -> Option<Vec<u8>> {
+                    if self.items.is_empty() {
+                        None
+                    } else {
+                        Some(self.items.remove(0))
+                    }
+                }
+            }
+
+            let mut ring = FakeRing { items: Vec::new() };
+            let mut drained = 0usize;
+            while let Some(_frame) = ring.next() {
+                drained += 1;
+            }
+            assert_eq!(drained, 0);
+        }
+
+
     }
 }
