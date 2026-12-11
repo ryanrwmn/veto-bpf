@@ -2,8 +2,10 @@
 #ifndef __VETO_ABI_H__
 #define __VETO_ABI_H__
 
-#if (defined(__BPF__) || defined(__KERNEL__)) && !defined(__VMLINUX_H__)
+#if defined(__BPF__) || defined(__KERNEL__) || defined(__VMLINUX_H__)
+#ifndef __VMLINUX_H__
 #include <linux/types.h>
+#endif
 #else
 #include <stdint.h>
 typedef uint8_t  __u8;
@@ -68,7 +70,7 @@ struct veto_verdict {
     __u8  _pad0[8];
 } __attribute__((aligned(8)));
 
-#if !defined(__BPF__)
+#if !defined(__BPF__) && !defined(__VMLINUX_H__)
 #include <assert.h>
 #include <stdalign.h>
 #include <stddef.h>

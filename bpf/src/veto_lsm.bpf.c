@@ -2,6 +2,9 @@
 #ifndef __BPF__
 #define __BPF__
 #endif
+#define _STDINT_H 1
+#define _BITS_STDINT_INTN_H 1
+#define _BITS_STDINT_UINTN_H 1
 
 #include "../include/vmlinux.h"
 #include <bpf/bpf_helpers.h>
@@ -100,6 +103,7 @@ static __always_inline int submit_and_evaluate(struct veto_event *ev) {
 
 SEC("lsm/bprm_check_security")
 int BPF_PROG(veto_bprm_check_security, struct linux_binprm *bprm) {
+    (void)ctx;
     __u64 cgid = bpf_get_current_cgroup_id();
     if (!is_monitored_cgroup(cgid)) {
         return 0;
@@ -118,6 +122,8 @@ int BPF_PROG(veto_bprm_check_security, struct linux_binprm *bprm) {
 
 SEC("lsm/socket_connect")
 int BPF_PROG(veto_socket_connect, struct socket *sock, struct sockaddr *address, int addrlen) {
+    (void)ctx;
+    (void)sock;
     __u64 cgid = bpf_get_current_cgroup_id();
     if (!is_monitored_cgroup(cgid)) {
         return 0;
@@ -140,7 +146,7 @@ int BPF_PROG(veto_socket_connect, struct socket *sock, struct sockaddr *address,
         } else if (family == AF_INET6 && addrlen >= (int)sizeof(struct sockaddr_in6)) {
             struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)address;
             ev.dst_port = bpf_ntohs(BPF_CORE_READ(sin6, sin6_port));
-            bpf_core_read(&ev.dst_addr[0], sizeof(ev.dst_addr), &sin6->sin6_addr.s6_addr);
+            bpf_core_read(&ev.dst_addr[0], sizeof(ev.dst_addr), &sin6->sin6_addr);
         }
     }
 
@@ -149,6 +155,7 @@ int BPF_PROG(veto_socket_connect, struct socket *sock, struct sockaddr *address,
 
 SEC("lsm.s/file_open")
 int BPF_PROG(veto_file_open, struct file *file) {
+    (void)ctx;
     __u64 cgid = bpf_get_current_cgroup_id();
     if (!is_monitored_cgroup(cgid)) {
         return 0;
