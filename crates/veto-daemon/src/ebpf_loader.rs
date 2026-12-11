@@ -77,6 +77,20 @@ pub mod kernel {
         }
     }
 
+    pub fn process_ring_event(
+        transport: &mut KernelTransport,
+        coordinator: &mut crate::VetoAuditCoordinator,
+        raw_frame: &[u8],
+        hitl_override: Option<veto_crypto::VetoAction>,
+    ) -> anyhow::Result<veto_crypto::VetoVerdict> {
+        let ev = event_from_ring_slice(raw_frame)?;
+        let rec = coordinator
+            .process_event(ev, hitl_override)
+            .map_err(|e| anyhow::anyhow!("audit coordinator error: {e}"))?;
+        transport.write_verdict(rec.verdict)?;
+        Ok(rec.verdict)
+    }
+
     pub fn event_from_ring_slice(data: &[u8]) -> anyhow::Result<VetoEvent> {
         let ev: &VetoEvent = bytemuck::try_from_bytes(data)
             .map_err(|e| anyhow::anyhow!("invalid VetoEvent ringbuf frame: {e}"))?;
