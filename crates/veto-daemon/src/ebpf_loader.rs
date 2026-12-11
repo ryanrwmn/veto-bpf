@@ -111,5 +111,34 @@ pub mod kernel {
             let decoded = event_from_ring_slice(raw).expect("valid 248-byte event frame");
             assert_eq!(decoded, ev);
         }
+
+        #[test]
+        fn decodes_and_attests_veto_event_through_coordinator() {
+            use bytemuck::Zeroable;
+            use veto_crypto::{generate_keypair, verify_digest, VetoAction, VetoEvent, VetoHookType};
+            use veto_merkle::verify_inclusion_proof;
+            use crate::{PolicyEngine, VetoAuditCoordinator};
+
+            let mut ev = VetoEvent::zeroed();
+            ev.event_id = 42;
+            ev.hook_type = VetoHookType::FileOpen as u32;
+            ev.pid = 1337;
+            let path = b"/etc/shadow";
+            ev.target_path[..path.len()].copy_from_slice(path);
+            ev.target_path_len = path.len() as u32;
+
+            let decoded = event_from_ring_slice(bytemuck::bytes_of(&ev)).expect("decode event");
+            let (pk, sk) = generate_keypair().expect("keygen");
+            let mut policy = PolicyEngine::default();
+            policy.denied_paths.insert("/etc/shadow".to_string());
+            let mut coord = VetoAuditCoordinator::new(pk.clone(), sk, policy, false);
+
+            let rec = coord.process_event(decoded, None).expect("process event");
+            assert_eq!(rec.verdict.action, VetoAction::Deny as u32);
+            assert!(verify_digest(&pk, &rec.signing_digest, &rec.signature));
+            let leaf_hash = coord.merkle_log().leaf_hash(rec.leaf_index).expect("leaf hash");
+            assert!(verify_inclusion_proof(&leaf_hash, &rec.proof, &rec.sth.root_hash));
+        }
+
     }
 }
