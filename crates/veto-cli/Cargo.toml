@@ -13,3 +13,5 @@ clap.workspace = true
 veto-crypto = { path = "../veto-crypto" }
 veto-daemon = { path = "../veto-daemon" }
 veto-merkle = { path = "../veto-merkle" }
+crossterm = "0.28"
+ratatui = "0.29"

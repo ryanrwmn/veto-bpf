@@ -1,3 +1,5 @@
+mod tui;
+
 use bytemuck::Zeroable;
 use clap::{Parser, Subcommand, ValueEnum};
 use veto_crypto::{
@@ -69,9 +71,11 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Launch interactive ratatui HITL gatekeeper and RFC 6962 Merkle audit TUI
+    Tui,
 }
 
-fn build_sample_event(event_id: u64, hook: VetoHookType, target: &str) -> VetoEvent {
+pub(crate) fn build_sample_event(event_id: u64, hook: VetoHookType, target: &str) -> VetoEvent {
     let mut ev = VetoEvent::zeroed();
     ev.event_id = event_id;
     ev.pid = 4242 + event_id as u32;
@@ -222,6 +226,9 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
             }
+        }
+        Commands::Tui => {
+            tui::run_tui()?;
         }
     }
 
