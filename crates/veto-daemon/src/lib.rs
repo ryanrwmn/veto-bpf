@@ -214,6 +214,20 @@ mod tests {
         assert_eq!(rec2.sth.tree_size, 2);
         assert!(verify_digest(&pk, &rec2.signing_digest, &rec2.signature));
     }
+
+    #[test]
+    fn policy_engine_requires_hitl_for_socket_connect_and_file_open() {
+        let engine = PolicyEngine::default();
+        let mut ev = VetoEvent::default();
+        ev.set_target_path("/var/log/syslog");
+
+        ev.hook_type = VetoHookType::SocketConnect as u32;
+        assert_eq!(engine.evaluate(&ev), VetoAction::RequireHitl);
+
+        ev.hook_type = VetoHookType::FileOpen as u32;
+        assert_eq!(engine.evaluate(&ev), VetoAction::RequireHitl);
+    }
+
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
