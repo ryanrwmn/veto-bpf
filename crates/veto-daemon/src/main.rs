@@ -1,4 +1,7 @@
 mod ebpf_loader;
+mod ipc;
+
+use std::path::Path;
 
 use tracing::{info, Level};
 use veto_crypto::{generate_keypair, VetoHookType};
@@ -82,6 +85,17 @@ fn parse_ebpf_obj_arg() -> Option<String> {
     None
 }
 
+
+fn parse_listen_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--listen" {
+            return args.next();
+        }
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -92,9 +106,14 @@ async fn main() -> anyhow::Result<()> {
     let mut policy = PolicyEngine::default();
     policy.denied_paths.insert("/etc/shadow".to_string());
     policy.hitl_required_hooks.insert(VetoHookType::BprmCheck as u32);
+    policy
+        .hitl_required_hooks
+        .insert(VetoHookType::SocketConnect as u32);
+    policy
+        .hitl_required_hooks
+        .insert(VetoHookType::FileOpen as u32);
 
-    #[allow(unused_mut)]
-    let mut coordinator = VetoAuditCoordinator::new(pk, sk, policy, false);
+    let mut coordinator = VetoAuditCoordinator::new(pk, sk, policy, true);
 
     #[cfg(feature = "ebpf")]
     {
@@ -108,6 +127,10 @@ async fn main() -> anyhow::Result<()> {
         coordinator.public_key().as_bytes()[2],
         coordinator.public_key().as_bytes()[3]
     );
+
+    if let Some(sock_path) = parse_listen_arg() {
+        ipc::serve_unix_socket(Path::new(&sock_path), &mut coordinator)?;
+    }
 
     Ok(())
 }

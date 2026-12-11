@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
@@ -15,13 +16,15 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use veto_crypto::{
-    generate_keypair, verify_digest, AttestationPublicKey, VetoAction, VetoEvent, VetoHookType,
-};
+use veto_crypto::{generate_keypair, verify_digest, VetoAction, VetoEvent, VetoHookType};
 use veto_daemon::{PolicyEngine, VetoAuditCoordinator};
 use veto_merkle::verify_inclusion_proof;
 
 use crate::build_sample_event;
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 struct PendingItem {
     event: VetoEvent,
@@ -40,9 +43,98 @@ struct AuditRow {
     proof_len: usize,
 }
 
+struct DaemonClient {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
+impl DaemonClient {
+    fn connect(sock_path: &str) -> anyhow::Result<(Self, String, u64, String)> {
+        let writer = UnixStream::connect(sock_path)?;
+        let reader_stream = writer.try_clone()?;
+        let mut reader = BufReader::new(reader_stream);
+
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let parts: Vec<&str> = line.trim_end_matches(&['\r', '\n'][..]).split('\t').collect();
+        if parts.len() != 4 || parts[0] != "HELLO" {
+            anyhow::bail!("unexpected daemon handshake: {}", line.trim());
+        }
+
+        let pk_hex = parts[1].to_string();
+        let tree_size = parts[2].parse::<u64>()?;
+        let root_hex = parts[3].to_string();
+        Ok((Self { reader, writer }, pk_hex, tree_size, root_hex))
+    }
+
+    fn send_decide(
+        &mut self,
+        item: &PendingItem,
+        decision: VetoAction,
+    ) -> anyhow::Result<(AuditRow, u32, u64, String)> {
+        let dec_str = if decision == VetoAction::Allow {
+            "ALLOW"
+        } else {
+            "DENY"
+        };
+        let sanitized_target = item.target.replace(['\t', '\n', '\r'], " ");
+        writeln!(
+            self.writer,
+            "DECIDE\t{}\t{}\t{}\t{}\t{}",
+            item.event.event_id, item.event.hook_type, item.event.pid, sanitized_target, dec_str
+        )?;
+        self.writer.flush()?;
+
+        let mut resp = String::new();
+        let n = self.reader.read_line(&mut resp)?;
+        if n == 0 {
+            anyhow::bail!("daemon closed IPC socket");
+        }
+
+        let parts: Vec<&str> = resp.trim_end_matches(&['\r', '\n'][..]).split('\t').collect();
+        if parts.len() != 10 || parts[0] != "ATTESTED" {
+            anyhow::bail!("daemon returned error: {}", resp.trim());
+        }
+
+        let event_id = parts[1].parse::<u64>()?;
+        let leaf_index = parts[2].parse::<usize>()?;
+        let action_label = if parts[3] == "ALLOW" { "ALLOW" } else { "DENY" };
+        let reason_code = parts[4].parse::<u32>()?;
+        let sig_ok = parts[5] == "true";
+        let proof_ok = parts[6] == "true";
+        let proof_len = parts[7].parse::<usize>()?;
+        let tree_size = parts[8].parse::<u64>()?;
+        let root_hex = parts[9].to_string();
+
+        Ok((
+            AuditRow {
+                event_id,
+                hook_label: item.hook_label,
+                target: item.target.clone(),
+                action_label,
+                leaf_index,
+                sig_ok,
+                proof_ok,
+                proof_len,
+            },
+            reason_code,
+            tree_size,
+            root_hex,
+        ))
+    }
+}
+
+enum Backend {
+    Local(VetoAuditCoordinator),
+    Remote(DaemonClient),
+}
+
 pub struct TuiApp {
-    pk: AttestationPublicKey,
-    coord: VetoAuditCoordinator,
+    backend: Backend,
+    mode_label: String,
+    pk_hex: String,
+    sth_tree_size: u64,
+    sth_root_hex: String,
     pending: VecDeque<PendingItem>,
     audit_rows: Vec<AuditRow>,
     next_event_id: u64,
@@ -66,14 +158,42 @@ impl TuiApp {
             .insert(VetoHookType::FileOpen as u32);
 
         let coord = VetoAuditCoordinator::new(pk, sk, policy, true);
+        let pk_hex = hex_encode(coord.public_key().as_bytes());
+        let sth = coord.merkle_log().signed_tree_head();
+        let sth_root_hex = hex_encode(&sth.root_hash);
+
         let mut app = Self {
-            pk,
-            coord,
+            backend: Backend::Local(coord),
+            mode_label: "LOCAL".to_string(),
+            pk_hex,
+            sth_tree_size: sth.tree_size,
+            sth_root_hex,
             pending: VecDeque::new(),
             audit_rows: Vec::new(),
             next_event_id: 1,
             status: "Ready: [y] Approve & Sign, [n] Deny, [i] Inject, [e] Export JSONL, [q] Quit"
                 .to_string(),
+            should_quit: false,
+        };
+
+        for _ in 0..4 {
+            app.inject_sample_event();
+        }
+        Ok(app)
+    }
+
+    pub fn connect(sock_path: &str) -> anyhow::Result<Self> {
+        let (client, pk_hex, sth_tree_size, sth_root_hex) = DaemonClient::connect(sock_path)?;
+        let mut app = Self {
+            backend: Backend::Remote(client),
+            mode_label: format!("DAEMON {sock_path}"),
+            pk_hex,
+            sth_tree_size,
+            sth_root_hex,
+            pending: VecDeque::new(),
+            audit_rows: Vec::new(),
+            next_event_id: 1,
+            status: format!("Connected to veto-daemon at {sock_path} — [y] Approve, [n] Deny, [i] Inject, [e] Export"),
             should_quit: false,
         };
 
@@ -117,44 +237,66 @@ impl TuiApp {
             return Ok(());
         };
 
-        let rec = self.coord.process_event(item.event, Some(decision))?;
-        let sig_ok = verify_digest(&self.pk, &rec.signing_digest, &rec.signature);
-        let leaf_hash = self
-            .coord
-            .merkle_log()
-            .leaf_hash(rec.leaf_index)
-            .ok_or_else(|| anyhow::anyhow!("missing leaf hash at index {}", rec.leaf_index))?;
-        let proof_ok = verify_inclusion_proof(&leaf_hash, &rec.proof, &rec.sth.root_hash);
+        match &mut self.backend {
+            Backend::Local(coord) => {
+                let rec = coord.process_event(item.event, Some(decision))?;
+                let sig_ok = verify_digest(coord.public_key(), &rec.signing_digest, &rec.signature);
+                let leaf_hash = coord
+                    .merkle_log()
+                    .leaf_hash(rec.leaf_index)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing leaf hash at index {}", rec.leaf_index)
+                    })?;
+                let proof_ok = verify_inclusion_proof(&leaf_hash, &rec.proof, &rec.sth.root_hash);
 
-        let action_label = if rec.verdict.action == VetoAction::Allow as u32 {
-            "ALLOW"
-        } else {
-            "DENY"
-        };
+                let action_label = if rec.verdict.action == VetoAction::Allow as u32 {
+                    "ALLOW"
+                } else {
+                    "DENY"
+                };
 
-        self.status = format!(
-            "Attested event #{} -> {} (reason={}, slh_dsa={}, rfc6962={}, tree_size={})",
-            rec.event.event_id,
-            action_label,
-            rec.verdict.reason_code,
-            sig_ok,
-            proof_ok,
-            rec.sth.tree_size
-        );
+                self.sth_tree_size = rec.sth.tree_size;
+                self.sth_root_hex = hex_encode(&rec.sth.root_hash);
+                self.status = format!(
+                    "Attested event #{} -> {} (reason={}, slh_dsa={}, rfc6962={}, tree_size={})",
+                    rec.event.event_id,
+                    action_label,
+                    rec.verdict.reason_code,
+                    sig_ok,
+                    proof_ok,
+                    rec.sth.tree_size
+                );
 
-        self.audit_rows.push(AuditRow {
-            event_id: rec.event.event_id,
-            hook_label: item.hook_label,
-            target: item.target,
-            action_label,
-            leaf_index: rec.leaf_index,
-            sig_ok,
-            proof_ok,
-            proof_len: rec.proof.audit_path.len(),
-        });
+                self.audit_rows.push(AuditRow {
+                    event_id: rec.event.event_id,
+                    hook_label: item.hook_label,
+                    target: item.target,
+                    action_label,
+                    leaf_index: rec.leaf_index,
+                    sig_ok,
+                    proof_ok,
+                    proof_len: rec.proof.audit_path.len(),
+                });
+            }
+            Backend::Remote(client) => {
+                let (row, reason_code, tree_size, root_hex) =
+                    client.send_decide(&item, decision)?;
+                self.sth_tree_size = tree_size;
+                self.sth_root_hex = root_hex;
+                self.status = format!(
+                    "Daemon attested #{} -> {} (reason={}, slh_dsa={}, rfc6962={}, tree_size={})",
+                    row.event_id,
+                    row.action_label,
+                    reason_code,
+                    row.sig_ok,
+                    row.proof_ok,
+                    tree_size
+                );
+                self.audit_rows.push(row);
+            }
+        }
         Ok(())
     }
-
 
     pub fn export_audit_jsonl(&mut self, path: &Path) -> anyhow::Result<usize> {
         let mut lines = Vec::with_capacity(self.audit_rows.len() + 1);
@@ -172,12 +314,9 @@ impl TuiApp {
             ));
         }
 
-        let sth = self.coord.merkle_log().signed_tree_head();
-        let root_hex: String = sth.root_hash.iter().map(|b| format!("{b:02x}")).collect();
-        let pk_hex: String = self.pk.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
         lines.push(format!(
             "{{\"type\":\"sth\",\"tree_size\":{},\"root_hash\":\"{}\",\"slh_dsa_pk\":\"{}\"}}",
-            sth.tree_size, root_hex, pk_hex
+            self.sth_tree_size, self.sth_root_hex, self.pk_hex
         ));
 
         fs::write(path, lines.join("\n") + "\n")?;
@@ -198,12 +337,12 @@ impl TuiApp {
 
         let header = Paragraph::new(Line::from(vec![
             Span::styled(
-                " Veto-BPF HITL Gatekeeper ",
+                format!(" Veto-BPF [{}] ", self.mode_label),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw("| FIPS 205 SLH-DSA-SHA2-128s + RFC 6962 | "),
+            Span::raw("| SLH-DSA-128s + RFC 6962 | "),
             Span::styled("[y] Approve  ", Style::default().fg(Color::Green)),
             Span::styled("[n] Deny  ", Style::default().fg(Color::Red)),
             Span::styled("[i] Inject  ", Style::default().fg(Color::Yellow)),
@@ -219,7 +358,9 @@ impl TuiApp {
             .split(chunks[1]);
 
         let pending_items: Vec<ListItem> = if self.pending.is_empty() {
-            vec![ListItem::new("  (No pending HITL requests — press [i] to inject)")]
+            vec![ListItem::new(
+                "  (No pending HITL requests — press [i] to inject)",
+            )]
         } else {
             self.pending
                 .iter()
@@ -284,30 +425,28 @@ impl TuiApp {
         );
         frame.render_widget(audit_list, body[1]);
 
-        let sth = self.coord.merkle_log().signed_tree_head();
-        let pk_bytes = self.pk.as_bytes();
+        let root_prefix = &self.sth_root_hex[..self.sth_root_hex.len().min(8)];
+        let pk_prefix = &self.pk_hex[..self.pk_hex.len().min(8)];
         let footer_text = format!(
-            "Merkle STH: tree_size={} root={:02x}{:02x}{:02x}{:02x}... | SLH-DSA PK={:02x}{:02x}{:02x}{:02x}...\nStatus: {}",
-            sth.tree_size,
-            sth.root_hash[0],
-            sth.root_hash[1],
-            sth.root_hash[2],
-            sth.root_hash[3],
-            pk_bytes[0],
-            pk_bytes[1],
-            pk_bytes[2],
-            pk_bytes[3],
-            self.status
+            "Merkle STH: tree_size={} root={}... | SLH-DSA PK={}...\nStatus: {}",
+            self.sth_tree_size, root_prefix, pk_prefix, self.status
         );
         let footer = Paragraph::new(footer_text)
             .wrap(Wrap { trim: true })
-            .block(Block::default().borders(Borders::ALL).title("Attestation & Merkle State"));
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Attestation & Merkle State"),
+            );
         frame.render_widget(footer, chunks[2]);
     }
 }
 
-pub fn run_tui() -> anyhow::Result<()> {
-    let mut app = TuiApp::new()?;
+pub fn run_tui(connect: Option<&str>) -> anyhow::Result<()> {
+    let mut app = match connect {
+        Some(sock_path) => TuiApp::connect(sock_path)?,
+        None => TuiApp::new()?,
+    };
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -374,7 +513,7 @@ mod tests {
         assert_eq!(app.audit_rows[0].action_label, "ALLOW");
         assert_eq!(app.audit_rows[1].action_label, "DENY");
         assert!(app.audit_rows.iter().all(|r| r.sig_ok && r.proof_ok));
-        assert_eq!(app.coord.merkle_log().signed_tree_head().tree_size, 2);
+        assert_eq!(app.sth_tree_size, 2);
     }
 
     #[test]

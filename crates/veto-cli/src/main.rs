@@ -72,7 +72,11 @@ enum Commands {
         json: bool,
     },
     /// Launch interactive ratatui HITL gatekeeper and RFC 6962 Merkle audit TUI
-    Tui,
+    Tui {
+        /// Connect to a running veto-daemon Unix socket (e.g. /tmp/veto-bpf.sock)
+        #[arg(long)]
+        connect: Option<String>,
+    },
 }
 
 pub(crate) fn build_sample_event(event_id: u64, hook: VetoHookType, target: &str) -> VetoEvent {
@@ -227,8 +231,8 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        Commands::Tui => {
-            tui::run_tui()?;
+        Commands::Tui { connect } => {
+            tui::run_tui(connect.as_deref())?;
         }
     }
 
