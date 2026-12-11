@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
+use std::fs;
 use std::io;
+use std::path::Path;
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -70,7 +72,7 @@ impl TuiApp {
             pending: VecDeque::new(),
             audit_rows: Vec::new(),
             next_event_id: 1,
-            status: "Ready: press [y] Approve & Sign SLH-DSA, [n] Deny, [i] Inject, [q] Quit"
+            status: "Ready: [y] Approve & Sign, [n] Deny, [i] Inject, [e] Export JSONL, [q] Quit"
                 .to_string(),
             should_quit: false,
         };
@@ -153,6 +155,37 @@ impl TuiApp {
         Ok(())
     }
 
+
+    pub fn export_audit_jsonl(&mut self, path: &Path) -> anyhow::Result<usize> {
+        let mut lines = Vec::with_capacity(self.audit_rows.len() + 1);
+        for row in &self.audit_rows {
+            lines.push(format!(
+                "{{\"type\":\"audit\",\"leaf_index\":{},\"event_id\":{},\"action\":\"{}\",\"hook\":\"{}\",\"target\":\"{}\",\"sig_ok\":{},\"proof_ok\":{},\"proof_len\":{}}}",
+                row.leaf_index,
+                row.event_id,
+                row.action_label,
+                row.hook_label,
+                row.target.replace('"', "\\\""),
+                row.sig_ok,
+                row.proof_ok,
+                row.proof_len
+            ));
+        }
+
+        let sth = self.coord.merkle_log().signed_tree_head();
+        let root_hex: String = sth.root_hash.iter().map(|b| format!("{b:02x}")).collect();
+        let pk_hex: String = self.pk.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        lines.push(format!(
+            "{{\"type\":\"sth\",\"tree_size\":{},\"root_hash\":\"{}\",\"slh_dsa_pk\":\"{}\"}}",
+            sth.tree_size, root_hex, pk_hex
+        ));
+
+        fs::write(path, lines.join("\n") + "\n")?;
+        let count = self.audit_rows.len();
+        self.status = format!("Exported {count} audit entries + STH to {}", path.display());
+        Ok(count)
+    }
+
     fn render(&self, frame: &mut Frame) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -174,6 +207,7 @@ impl TuiApp {
             Span::styled("[y] Approve  ", Style::default().fg(Color::Green)),
             Span::styled("[n] Deny  ", Style::default().fg(Color::Red)),
             Span::styled("[i] Inject  ", Style::default().fg(Color::Yellow)),
+            Span::styled("[e] Export  ", Style::default().fg(Color::Cyan)),
             Span::styled("[q] Quit", Style::default().fg(Color::Gray)),
         ]))
         .block(Block::default().borders(Borders::ALL).title("Control Plane"));
@@ -228,15 +262,15 @@ impl TuiApp {
                         Color::Red
                     };
                     ListItem::new(format!(
-                        "leaf={} #{} {} [{}] {} sig={} proof={}({})",
+                        "L{} #{} {} sig={} prf={}({}) [{}] {}",
                         row.leaf_index,
                         row.event_id,
                         row.action_label,
+                        if row.sig_ok { "OK" } else { "BAD" },
+                        if row.proof_ok { "OK" } else { "BAD" },
+                        row.proof_len,
                         row.hook_label,
-                        row.target,
-                        if row.sig_ok { "OK" } else { "FAIL" },
-                        if row.proof_ok { "OK" } else { "FAIL" },
-                        row.proof_len
+                        row.target
                     ))
                     .style(Style::default().fg(color))
                 })
@@ -303,6 +337,9 @@ pub fn run_tui() -> anyhow::Result<()> {
                         KeyCode::Char('i') | KeyCode::Char('I') => {
                             app.inject_sample_event();
                         }
+                        KeyCode::Char('e') | KeyCode::Char('E') => {
+                            app.export_audit_jsonl(Path::new("veto-audit.jsonl"))?;
+                        }
                         _ => {}
                     }
                 }
@@ -338,5 +375,23 @@ mod tests {
         assert_eq!(app.audit_rows[1].action_label, "DENY");
         assert!(app.audit_rows.iter().all(|r| r.sig_ok && r.proof_ok));
         assert_eq!(app.coord.merkle_log().signed_tree_head().tree_size, 2);
+    }
+
+    #[test]
+    fn tui_app_exports_jsonl_audit_and_sth() {
+        let mut app = TuiApp::new().expect("tui app should initialize");
+        app.decide_current(VetoAction::Allow)
+            .expect("approve should attest");
+
+        let out = std::env::temp_dir().join("veto_tui_export_test.jsonl");
+        let count = app.export_audit_jsonl(&out).expect("export should succeed");
+        assert_eq!(count, 1);
+
+        let body = fs::read_to_string(&out).expect("exported file should be readable");
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"type\":\"audit\""));
+        assert!(lines[1].contains("\"type\":\"sth\""));
+        let _ = fs::remove_file(&out);
     }
 }
