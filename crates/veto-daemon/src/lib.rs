@@ -29,9 +29,7 @@ impl PolicyEngine {
         if self.denied_paths.contains(target) {
             return (VetoAction::Deny, 1001);
         }
-        if self.hitl_required_hooks.contains(&event.hook_type)
-            && event.hook_type == VetoHookType::BprmCheck as u32
-        {
+        if self.hitl_required_hooks.contains(&event.hook_type) {
             return (VetoAction::RequireHitl, 2001);
         }
         (VetoAction::Allow, 0)
