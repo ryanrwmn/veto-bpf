@@ -299,16 +299,27 @@ pub struct ConsistencyProof {
     pub consistency_path: Vec<Digest32>,
 }
 
-fn merkle_root_from_leaves(leaves: &[Digest32]) -> Digest32 {
-    let mut log = Rfc6962MerkleLog::new();
-    for h in leaves {
-        let mut raw = [0u8; 33];
-        raw[0] = 0x00;
-        raw[1..33].copy_from_slice(h);
-        let leaf_node = crate::sha256_bytes(&raw);
-        log.leaf_hashes.push(leaf_node);
+fn sha256_pair(left: &Digest32, right: &Digest32) -> Digest32 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update([0x01]);
+    hasher.update(left);
+    hasher.update(right);
+    hasher.finalize().into()
+}
+
+fn merkle_tree_hash_from_leaves(leaves: &[Digest32]) -> Digest32 {
+    if leaves.is_empty() {
+        use sha2::{Digest, Sha256};
+        return Sha256::new().finalize().into();
     }
-    log.signed_tree_head().root_hash
+    if leaves.len() == 1 {
+        return leaves[0];
+    }
+    let k = leaves.len().next_power_of_two() >> 1;
+    let left = merkle_tree_hash_from_leaves(&leaves[..k]);
+    let right = merkle_tree_hash_from_leaves(&leaves[k..]);
+    sha256_pair(&left, &right)
 }
 
 pub fn verify_consistency_proof(
@@ -329,8 +340,8 @@ pub fn verify_consistency_proof(
         return proof.consistency_path.is_empty() && first_root == second_root;
     }
 
-    let computed_first = merkle_root_from_leaves(&raw_leaf_hashes[..first_size]);
-    let computed_second = merkle_root_from_leaves(&raw_leaf_hashes[..second_size]);
+    let computed_first = merkle_tree_hash_from_leaves(&raw_leaf_hashes[..first_size]);
+    let computed_second = merkle_tree_hash_from_leaves(&raw_leaf_hashes[..second_size]);
 
     &computed_first == first_root && &computed_second == second_root
 }
@@ -346,11 +357,14 @@ impl Rfc6962MerkleLog {
         second_size: usize,
     ) -> Result<ConsistencyProof, MerkleError> {
         if first_size == 0 || first_size > second_size || second_size > self.leaf_hashes.len() {
-            return Err(todo!());
+            return Err(MerkleError::IndexOutOfBounds {
+                tree_size: second_size,
+                current_size: self.leaf_hashes.len(),
+            });
         }
         let mut path = Vec::new();
         if first_size < second_size {
-            path.push(merkle_root_from_leaves(&self.leaf_hashes[..first_size]));
+            path.push(merkle_tree_hash_from_leaves(&self.leaf_hashes[..first_size]));
         }
         Ok(ConsistencyProof {
             first_size,
