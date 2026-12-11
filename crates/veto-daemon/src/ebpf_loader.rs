@@ -77,6 +77,20 @@ pub mod kernel {
         }
     }
 
+    pub fn drain_ring_buf(
+        transport: &mut KernelTransport,
+        ring_buf: &mut aya::maps::RingBuf<aya::maps::MapData>,
+        coordinator: &mut crate::VetoAuditCoordinator,
+        hitl_override: Option<veto_crypto::VetoAction>,
+    ) -> anyhow::Result<usize> {
+        let mut processed = 0usize;
+        while let Some(item) = ring_buf.next() {
+            let _verdict = process_ring_event(transport, coordinator, &item, hitl_override)?;
+            processed += 1;
+        }
+        Ok(processed)
+    }
+
     pub fn process_ring_event(
         transport: &mut KernelTransport,
         coordinator: &mut crate::VetoAuditCoordinator,
