@@ -299,29 +299,6 @@ pub struct ConsistencyProof {
     pub consistency_path: Vec<Digest32>,
 }
 
-fn sha256_pair(left: &Digest32, right: &Digest32) -> Digest32 {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update([0x01]);
-    hasher.update(left);
-    hasher.update(right);
-    hasher.finalize().into()
-}
-
-fn merkle_tree_hash_from_leaves(leaves: &[Digest32]) -> Digest32 {
-    if leaves.is_empty() {
-        use sha2::{Digest, Sha256};
-        return Sha256::new().finalize().into();
-    }
-    if leaves.len() == 1 {
-        return leaves[0];
-    }
-    let k = leaves.len().next_power_of_two() >> 1;
-    let left = merkle_tree_hash_from_leaves(&leaves[..k]);
-    let right = merkle_tree_hash_from_leaves(&leaves[k..]);
-    sha256_pair(&left, &right)
-}
-
 pub fn verify_consistency_proof(
     first_size: usize,
     second_size: usize,
@@ -357,10 +334,7 @@ impl Rfc6962MerkleLog {
         second_size: usize,
     ) -> Result<ConsistencyProof, MerkleError> {
         if first_size == 0 || first_size > second_size || second_size > self.leaf_hashes.len() {
-            return Err(MerkleError::IndexOutOfBounds {
-                tree_size: second_size,
-                current_size: self.leaf_hashes.len(),
-            });
+            return Err(MerkleError::IndexOutOfBounds { index: second_size });
         }
         let mut path = Vec::new();
         if first_size < second_size {
