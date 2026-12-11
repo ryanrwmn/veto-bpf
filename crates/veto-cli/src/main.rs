@@ -4,7 +4,7 @@ use veto_crypto::{
     generate_keypair, verify_digest, VetoAction, VetoEvent, VetoHookType, VETO_TARGET_PATH_LEN,
 };
 use veto_daemon::{PolicyEngine, VetoAuditCoordinator};
-use veto_merkle::verify_inclusion_proof;
+use veto_merkle::{verify_consistency_proof, verify_inclusion_proof};
 
 #[derive(Parser)]
 #[command(name = "veto-cli", about = "Veto-BPF attestation and Merkle audit CLI")]
@@ -141,6 +141,7 @@ fn main() -> anyhow::Result<()> {
 
             let mut coord = VetoAuditCoordinator::new(pk, sk, policy, false);
             let total = count.max(1);
+            let mut first_sth = None;
 
             for id in 1..=total {
                 let (hook, path, hitl) = match id % 3 {
@@ -156,6 +157,9 @@ fn main() -> anyhow::Result<()> {
                     .leaf_hash(rec.leaf_index)
                     .ok_or_else(|| anyhow::anyhow!("missing leaf hash"))?;
                 let proof_ok = verify_inclusion_proof(&leaf_hash, &rec.proof, &rec.sth.root_hash);
+                if rec.sth.tree_size == 2 {
+                    first_sth = Some(rec.sth.clone());
+                }
                 println!(
                     "event_id={} leaf={} action={} sig_valid={} proof_valid={} tree_size={} proof_len={}",
                     rec.event.event_id,
@@ -165,6 +169,33 @@ fn main() -> anyhow::Result<()> {
                     proof_ok,
                     rec.sth.tree_size,
                     rec.proof.audit_path.len()
+                );
+            }
+
+            if let Some(sth1) = first_sth {
+                let sth2 = coord.merkle_log().signed_tree_head();
+                let cproof = coord
+                    .merkle_log()
+                    .consistency_proof(sth1.tree_size, sth2.tree_size)?;
+                let raw_leaves: Vec<_> = (0..sth2.tree_size)
+                    .map(|i| {
+                        coord
+                            .merkle_log()
+                            .leaf_hash(i)
+                            .ok_or_else(|| anyhow::anyhow!("missing leaf hash at {i}"))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let c_ok = verify_consistency_proof(
+                    sth1.tree_size,
+                    sth2.tree_size,
+                    &sth1.root_hash,
+                    &sth2.root_hash,
+                    &cproof,
+                    &raw_leaves,
+                );
+                println!(
+                    "consistency_check first_size={} second_size={} consistent={}",
+                    sth1.tree_size, sth2.tree_size, c_ok
                 );
             }
         }
