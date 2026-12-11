@@ -2,7 +2,7 @@
 #ifndef __VETO_ABI_H__
 #define __VETO_ABI_H__
 
-#if defined(__BPF__) || defined(__KERNEL__)
+#if (defined(__BPF__) || defined(__KERNEL__)) && !defined(__VMLINUX_H__)
 #include <linux/types.h>
 #else
 #include <stdint.h>
