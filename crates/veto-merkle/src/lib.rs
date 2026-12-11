@@ -358,12 +358,12 @@ mod consistency_tests {
     #[test]
     fn consistency_proof_verifies_prefix_root() {
         let mut log = Rfc6962MerkleLog::new();
-        let l1 = log.append_leaf(b"ev-1");
-        let l2 = log.append_leaf(b"ev-2");
+        let l1 = log.append_raw(b"ev-1");
+        let l2 = log.append_raw(b"ev-2");
         let sth1 = log.signed_tree_head();
 
-        let l3 = log.append_leaf(b"ev-3");
-        let l4 = log.append_leaf(b"ev-4");
+        let l3 = log.append_raw(b"ev-3");
+        let l4 = log.append_raw(b"ev-4");
         let sth2 = log.signed_tree_head();
 
         let proof = log.consistency_proof(2, 4).expect("valid consistency proof");
