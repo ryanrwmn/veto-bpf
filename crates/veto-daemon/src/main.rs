@@ -81,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
     policy.denied_paths.insert("/etc/shadow".to_string());
     policy.hitl_required_hooks.insert(VetoHookType::BprmCheck as u32);
 
+    #[allow(unused_mut)]
     let mut coordinator = VetoAuditCoordinator::new(pk, sk, policy, false);
 
     #[cfg(feature = "ebpf")]
