@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tracing::{info, Level};
 use veto_crypto::{generate_keypair, VetoHookType};
-use veto_daemon::{PolicyEngine, VetoAuditCoordinator};
+use veto_daemon::{DaemonPolicyConfig, PolicyEngine, VetoAuditCoordinator};
 
 #[cfg(feature = "ebpf")]
 fn try_init_ebpf_transport(
@@ -57,10 +57,16 @@ fn try_init_ebpf_transport(
                         None,
                     )
                     .is_ok();
+                    let cgroup_registered = if let Some(cgid) = parse_cgroup_id_arg() {
+                        transport.add_monitored_cgroup(cgid).is_ok()
+                    } else {
+                        let _ = transport.monitored_cgroups_map();
+                        false
+                    };
                     let write_ok = transport.write_verdict(_verdict.0).is_ok();
                     info!(
-                        "loaded ebpf object {} (ringbuf={}, drained={}, process_ok={}, verdicts_map={})",
-                        path, ring_ok, drained_count, proc_ok, write_ok
+                        "loaded ebpf object {} (ringbuf={}, drained={}, process_ok={}, verdicts_map={}, cgroup_registered={})",
+                        path, ring_ok, drained_count, proc_ok, write_ok, cgroup_registered
                     );
                 }
                 Err(err) => {
@@ -85,11 +91,31 @@ fn parse_ebpf_obj_arg() -> Option<String> {
     None
 }
 
+#[cfg(feature = "ebpf")]
+fn parse_cgroup_id_arg() -> Option<u64> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--cgroup-id" {
+            return args.next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    None
+}
 
 fn parse_listen_arg() -> Option<String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--listen" {
+            return args.next();
+        }
+    }
+    None
+}
+
+fn parse_policy_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--policy" {
             return args.next();
         }
     }
@@ -103,15 +129,25 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let (pk, sk) = generate_keypair().map_err(|e| anyhow::anyhow!(e))?;
-    let mut policy = PolicyEngine::default();
-    policy.denied_paths.insert("/etc/shadow".to_string());
-    policy.hitl_required_hooks.insert(VetoHookType::BprmCheck as u32);
-    policy
-        .hitl_required_hooks
-        .insert(VetoHookType::SocketConnect as u32);
-    policy
-        .hitl_required_hooks
-        .insert(VetoHookType::FileOpen as u32);
+    let policy = if let Some(policy_path) = parse_policy_arg() {
+        let raw = std::fs::read_to_string(&policy_path)
+            .map_err(|e| anyhow::anyhow!("failed to read policy file {policy_path}: {e}"))?;
+        let cfg = DaemonPolicyConfig::from_toml_str(&raw)
+            .map_err(|e| anyhow::anyhow!("failed to parse TOML policy {policy_path}: {e}"))?;
+        info!("loaded TOML policy from {}", policy_path);
+        cfg.into_policy_engine()
+    } else {
+        let mut policy = PolicyEngine::default();
+        policy.denied_paths.insert("/etc/shadow".to_string());
+        policy.hitl_required_hooks.insert(VetoHookType::BprmCheck as u32);
+        policy
+            .hitl_required_hooks
+            .insert(VetoHookType::SocketConnect as u32);
+        policy
+            .hitl_required_hooks
+            .insert(VetoHookType::FileOpen as u32);
+        policy
+    };
 
     let mut coordinator = VetoAuditCoordinator::new(pk, sk, policy, true);
 
