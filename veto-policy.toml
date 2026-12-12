@@ -1,0 +1,7 @@
+denied_paths = [
+  "/etc/shadow",
+  "/root/.ssh/id_ed25519",
+]
+hitl_bprm_check = true
+hitl_socket_connect = true
+hitl_file_open = true
