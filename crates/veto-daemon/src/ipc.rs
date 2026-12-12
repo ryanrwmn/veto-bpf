@@ -20,6 +20,15 @@ pub fn format_hello(coordinator: &VetoAuditCoordinator) -> String {
     format!("HELLO\t{pk_hex}\t{}\t{root_hex}", sth.tree_size)
 }
 
+pub fn format_event_frame(event: &VetoEvent, hook_label: &str, target: &str) -> String {
+    let clean_hook = hook_label.replace(['\t', '\n', '\r'], " ");
+    let clean_target = target.replace(['\t', '\n', '\r'], " ");
+    format!(
+        "EVENT\t{}\t{}\t{clean_hook}\t{}\t{clean_target}",
+        event.event_id, event.hook_type, event.pid
+    )
+}
+
 pub fn handle_ipc_line(line: &str, coordinator: &mut VetoAuditCoordinator) -> String {
     let parts: Vec<&str> = line.trim_end_matches(&['\r', '\n'][..]).split('\t').collect();
     if parts.len() != 6 || parts[0] != "DECIDE" {
@@ -193,5 +202,15 @@ mod tests {
         assert_eq!(fields2[0], "ATTESTED");
         assert_eq!(fields2[3], "DENY");
         assert_eq!(fields2[8], "2");
+
+        let mut ev = VetoEvent::zeroed();
+        ev.event_id = 77;
+        ev.hook_type = VetoHookType::SocketConnect as u32;
+        ev.pid = 5150;
+        let frame = format_event_frame(&ev, "SOCK_CONN", "/dev/tcp/198.51.100.10/443");
+        assert_eq!(
+            frame,
+            "EVENT\t77\t2\tSOCK_CONN\t5150\t/dev/tcp/198.51.100.10/443"
+        );
     }
 }
