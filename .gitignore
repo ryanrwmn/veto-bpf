@@ -25,3 +25,4 @@ rustc-ice-*.txt
 veto-audit.jsonl
 bpf/include/vmlinux.h
 bpf/build/
+vm-harness/

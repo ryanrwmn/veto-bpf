@@ -24,6 +24,7 @@ pub mod kernel {
 
     pub struct KernelTransport {
         pub ebpf: Ebpf,
+        pub links: Vec<aya::programs::links::Link>,
     }
 
     impl KernelTransport {
@@ -33,19 +34,25 @@ pub mod kernel {
             let btf =
                 Btf::from_sys_fs().context("failed to read system BTF from /sys/kernel/btf/vmlinux")?;
 
+            let mut links = Vec::new();
             for hook in ["veto_bprm_check_security", "veto_socket_connect", "veto_file_open"] {
                 if let Some(prog) = ebpf.program_mut(hook) {
                     if let Ok(lsm) = prog.try_into() {
                         let lsm: &mut Lsm = lsm;
                         lsm.load(hook, &btf)
                             .with_context(|| format!("failed to load LSM hook {hook}"))?;
-                        lsm.attach()
+                        let link_id = lsm
+                            .attach()
                             .with_context(|| format!("failed to attach LSM hook {hook}"))?;
+                        let owned_link = lsm
+                            .take_link(link_id)
+                            .with_context(|| format!("failed to take LSM link for {hook}"))?;
+                        links.push(owned_link.into());
                     }
                 }
             }
 
-            Ok(Self { ebpf })
+            Ok(Self { ebpf, links })
         }
 
         pub fn take_ring_buf(&mut self) -> anyhow::Result<RingBuf<MapData>> {
