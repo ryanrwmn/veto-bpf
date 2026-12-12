@@ -1,10 +1,13 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::Duration;
 
+use bytemuck::Zeroable;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -16,7 +19,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
-use veto_crypto::{generate_keypair, verify_digest, VetoAction, VetoEvent, VetoHookType};
+use veto_crypto::{
+    generate_keypair, verify_digest, VetoAction, VetoEvent, VetoHookType, VETO_TARGET_PATH_LEN,
+};
 use veto_daemon::{PolicyEngine, VetoAuditCoordinator};
 use veto_merkle::verify_inclusion_proof;
 
@@ -24,6 +29,15 @@ use crate::build_sample_event;
 
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hook_label_from_type(hook_type: u32) -> &'static str {
+    match hook_type {
+        x if x == VetoHookType::BprmCheck as u32 => "BPRM_EXEC",
+        x if x == VetoHookType::SocketConnect as u32 => "SOCK_CONN",
+        x if x == VetoHookType::FileOpen as u32 => "FILE_OPEN",
+        _ => "UNKNOWN",
+    }
 }
 
 struct PendingItem {
@@ -43,8 +57,89 @@ struct AuditRow {
     proof_len: usize,
 }
 
+enum DaemonMsg {
+    Event(PendingItem),
+    Attested {
+        event_id: u64,
+        leaf_index: usize,
+        action_label: &'static str,
+        reason_code: u32,
+        sig_ok: bool,
+        proof_ok: bool,
+        proof_len: usize,
+        tree_size: u64,
+        root_hex: String,
+    },
+    Error(String),
+    Disconnected,
+}
+
+fn parse_event_frame(line: &str) -> anyhow::Result<PendingItem> {
+    let parts: Vec<&str> = line.trim_end_matches(&['\r', '\n'][..]).split('\t').collect();
+    if parts.len() != 6 || parts[0] != "EVENT" {
+        anyhow::bail!("invalid EVENT frame: {}", line.trim());
+    }
+
+    let event_id = parts[1].parse::<u64>()?;
+    let hook_type = parts[2].parse::<u32>()?;
+    let hook_label = match parts[3] {
+        "BPRM_EXEC" => "BPRM_EXEC",
+        "SOCK_CONN" => "SOCK_CONN",
+        "FILE_OPEN" => "FILE_OPEN",
+        _ => hook_label_from_type(hook_type),
+    };
+    let pid = parts[4].parse::<u32>()?;
+    let target = parts[5].to_string();
+
+    let mut ev = VetoEvent::zeroed();
+    ev.event_id = event_id;
+    ev.hook_type = hook_type;
+    ev.pid = pid;
+    ev.tid = pid;
+    ev.uid = 1000;
+    ev.gid = 1000;
+    let bytes = target.as_bytes();
+    let copy_len = bytes.len().min(VETO_TARGET_PATH_LEN - 1);
+    ev.target_path[..copy_len].copy_from_slice(&bytes[..copy_len]);
+
+    Ok(PendingItem {
+        event: ev,
+        hook_label,
+        target,
+    })
+}
+
+fn parse_daemon_line(line: &str) -> DaemonMsg {
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+    let parts: Vec<&str> = trimmed.split('\t').collect();
+    match parts.first().copied() {
+        Some("EVENT") => match parse_event_frame(trimmed) {
+            Ok(item) => DaemonMsg::Event(item),
+            Err(err) => DaemonMsg::Error(err.to_string()),
+        },
+        Some("ATTESTED") if parts.len() == 10 => {
+            let parsed = (|| -> anyhow::Result<DaemonMsg> {
+                Ok(DaemonMsg::Attested {
+                    event_id: parts[1].parse::<u64>()?,
+                    leaf_index: parts[2].parse::<usize>()?,
+                    action_label: if parts[3] == "ALLOW" { "ALLOW" } else { "DENY" },
+                    reason_code: parts[4].parse::<u32>()?,
+                    sig_ok: parts[5] == "true",
+                    proof_ok: parts[6] == "true",
+                    proof_len: parts[7].parse::<usize>()?,
+                    tree_size: parts[8].parse::<u64>()?,
+                    root_hex: parts[9].to_string(),
+                })
+            })();
+            parsed.unwrap_or_else(|e| DaemonMsg::Error(format!("bad ATTESTED frame: {e}")))
+        }
+        Some("ERR") => DaemonMsg::Error(trimmed.to_string()),
+        _ => DaemonMsg::Error(format!("unexpected daemon frame: {trimmed}")),
+    }
+}
+
 struct DaemonClient {
-    reader: BufReader<UnixStream>,
+    rx: Receiver<DaemonMsg>,
     writer: UnixStream,
 }
 
@@ -64,14 +159,41 @@ impl DaemonClient {
         let pk_hex = parts[1].to_string();
         let tree_size = parts[2].parse::<u64>()?;
         let root_hex = parts[3].to_string();
-        Ok((Self { reader, writer }, pk_hex, tree_size, root_hex))
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                match reader.read_line(&mut buf) {
+                    Ok(0) => {
+                        let _ = tx.send(DaemonMsg::Disconnected);
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(parse_daemon_line(&buf)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(DaemonMsg::Error(format!("ipc read error: {err}")));
+                        let _ = tx.send(DaemonMsg::Disconnected);
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok((Self { rx, writer }, pk_hex, tree_size, root_hex))
     }
 
-    fn send_decide(
-        &mut self,
-        item: &PendingItem,
-        decision: VetoAction,
-    ) -> anyhow::Result<(AuditRow, u32, u64, String)> {
+    fn request_inject(&mut self, event_id: u64) -> anyhow::Result<()> {
+        writeln!(self.writer, "INJECT\t{event_id}")?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn send_decide(&mut self, item: &PendingItem, decision: VetoAction) -> anyhow::Result<()> {
         let dec_str = if decision == VetoAction::Allow {
             "ALLOW"
         } else {
@@ -84,43 +206,7 @@ impl DaemonClient {
             item.event.event_id, item.event.hook_type, item.event.pid, sanitized_target, dec_str
         )?;
         self.writer.flush()?;
-
-        let mut resp = String::new();
-        let n = self.reader.read_line(&mut resp)?;
-        if n == 0 {
-            anyhow::bail!("daemon closed IPC socket");
-        }
-
-        let parts: Vec<&str> = resp.trim_end_matches(&['\r', '\n'][..]).split('\t').collect();
-        if parts.len() != 10 || parts[0] != "ATTESTED" {
-            anyhow::bail!("daemon returned error: {}", resp.trim());
-        }
-
-        let event_id = parts[1].parse::<u64>()?;
-        let leaf_index = parts[2].parse::<usize>()?;
-        let action_label = if parts[3] == "ALLOW" { "ALLOW" } else { "DENY" };
-        let reason_code = parts[4].parse::<u32>()?;
-        let sig_ok = parts[5] == "true";
-        let proof_ok = parts[6] == "true";
-        let proof_len = parts[7].parse::<usize>()?;
-        let tree_size = parts[8].parse::<u64>()?;
-        let root_hex = parts[9].to_string();
-
-        Ok((
-            AuditRow {
-                event_id,
-                hook_label: item.hook_label,
-                target: item.target.clone(),
-                action_label,
-                leaf_index,
-                sig_ok,
-                proof_ok,
-                proof_len,
-            },
-            reason_code,
-            tree_size,
-            root_hex,
-        ))
+        Ok(())
     }
 }
 
@@ -136,6 +222,7 @@ pub struct TuiApp {
     sth_tree_size: u64,
     sth_root_hex: String,
     pending: VecDeque<PendingItem>,
+    in_flight: HashMap<u64, (&'static str, String)>,
     audit_rows: Vec<AuditRow>,
     next_event_id: u64,
     status: String,
@@ -169,6 +256,7 @@ impl TuiApp {
             sth_tree_size: sth.tree_size,
             sth_root_hex,
             pending: VecDeque::new(),
+            in_flight: HashMap::new(),
             audit_rows: Vec::new(),
             next_event_id: 1,
             status: "Ready: [y] Approve & Sign, [n] Deny, [i] Inject, [e] Export JSONL, [q] Quit"
@@ -191,9 +279,12 @@ impl TuiApp {
             sth_tree_size,
             sth_root_hex,
             pending: VecDeque::new(),
+            in_flight: HashMap::new(),
             audit_rows: Vec::new(),
             next_event_id: 1,
-            status: format!("Connected to veto-daemon at {sock_path} — [y] Approve, [n] Deny, [i] Inject, [e] Export"),
+            status: format!(
+                "Connected to veto-daemon at {sock_path} — [y] Approve, [n] Deny, [i] Inject, [e] Export"
+            ),
             should_quit: false,
         };
 
@@ -203,32 +294,103 @@ impl TuiApp {
         Ok(app)
     }
 
+    pub fn poll_remote(&mut self) {
+        let messages: Vec<DaemonMsg> = match &self.backend {
+            Backend::Local(_) => return,
+            Backend::Remote(client) => client.rx.try_iter().collect(),
+        };
+
+        for msg in messages {
+            match msg {
+                DaemonMsg::Event(item) => {
+                    self.status = format!(
+                        "Streamed event #{} ({} -> {})",
+                        item.event.event_id, item.hook_label, item.target
+                    );
+                    if item.event.event_id >= self.next_event_id {
+                        self.next_event_id = item.event.event_id + 1;
+                    }
+                    self.pending.push_back(item);
+                }
+                DaemonMsg::Attested {
+                    event_id,
+                    leaf_index,
+                    action_label,
+                    reason_code,
+                    sig_ok,
+                    proof_ok,
+                    proof_len,
+                    tree_size,
+                    root_hex,
+                } => {
+                    let (hook_label, target) = self
+                        .in_flight
+                        .remove(&event_id)
+                        .unwrap_or(("UNKNOWN", "<unknown>".to_string()));
+                    self.sth_tree_size = tree_size;
+                    self.sth_root_hex = root_hex;
+                    self.status = format!(
+                        "Daemon attested #{event_id} -> {action_label} (reason={reason_code}, slh_dsa={sig_ok}, rfc6962={proof_ok}, tree_size={tree_size})"
+                    );
+                    self.audit_rows.push(AuditRow {
+                        event_id,
+                        hook_label,
+                        target,
+                        action_label,
+                        leaf_index,
+                        sig_ok,
+                        proof_ok,
+                        proof_len,
+                    });
+                }
+                DaemonMsg::Error(err) => {
+                    self.status = format!("Daemon error: {err}");
+                }
+                DaemonMsg::Disconnected => {
+                    self.status = "Disconnected from veto-daemon IPC socket".to_string();
+                }
+            }
+        }
+    }
+
     pub fn inject_sample_event(&mut self) {
         let id = self.next_event_id;
         self.next_event_id += 1;
 
-        let (hook, hook_label, target) = match id % 4 {
-            1 => (VetoHookType::BprmCheck, "BPRM_EXEC", "/usr/bin/curl"),
-            2 => (VetoHookType::FileOpen, "FILE_OPEN", "/etc/shadow"),
-            3 => (
-                VetoHookType::SocketConnect,
-                "SOCK_CONN",
-                "/dev/tcp/198.51.100.10/443",
-            ),
-            _ => (
-                VetoHookType::FileOpen,
-                "FILE_OPEN",
-                "/home/agent/.ssh/id_ed25519",
-            ),
-        };
+        match &mut self.backend {
+            Backend::Local(_) => {
+                let (hook, hook_label, target) = match id % 4 {
+                    1 => (VetoHookType::BprmCheck, "BPRM_EXEC", "/usr/bin/curl"),
+                    2 => (VetoHookType::FileOpen, "FILE_OPEN", "/etc/shadow"),
+                    3 => (
+                        VetoHookType::SocketConnect,
+                        "SOCK_CONN",
+                        "/dev/tcp/198.51.100.10/443",
+                    ),
+                    _ => (
+                        VetoHookType::FileOpen,
+                        "FILE_OPEN",
+                        "/home/agent/.ssh/id_ed25519",
+                    ),
+                };
 
-        let event = build_sample_event(id, hook, target);
-        self.pending.push_back(PendingItem {
-            event,
-            hook_label,
-            target: target.to_string(),
-        });
-        self.status = format!("Queued event #{id} ({hook_label} -> {target})");
+                let event = build_sample_event(id, hook, target);
+                self.pending.push_back(PendingItem {
+                    event,
+                    hook_label,
+                    target: target.to_string(),
+                });
+                self.status = format!("Queued event #{id} ({hook_label} -> {target})");
+            }
+            Backend::Remote(client) => match client.request_inject(id) {
+                Ok(()) => {
+                    self.status = format!("Requested daemon EVENT #{id}");
+                }
+                Err(err) => {
+                    self.status = format!("Failed to request event #{id}: {err}");
+                }
+            },
+        }
     }
 
     pub fn decide_current(&mut self, decision: VetoAction) -> anyhow::Result<()> {
@@ -279,20 +441,10 @@ impl TuiApp {
                 });
             }
             Backend::Remote(client) => {
-                let (row, reason_code, tree_size, root_hex) =
-                    client.send_decide(&item, decision)?;
-                self.sth_tree_size = tree_size;
-                self.sth_root_hex = root_hex;
-                self.status = format!(
-                    "Daemon attested #{} -> {} (reason={}, slh_dsa={}, rfc6962={}, tree_size={})",
-                    row.event_id,
-                    row.action_label,
-                    reason_code,
-                    row.sig_ok,
-                    row.proof_ok,
-                    tree_size
-                );
-                self.audit_rows.push(row);
+                self.in_flight
+                    .insert(item.event.event_id, (item.hook_label, item.target.clone()));
+                client.send_decide(&item, decision)?;
+                self.status = format!("Sent decision for event #{} to daemon...", item.event.event_id);
             }
         }
         Ok(())
@@ -456,6 +608,7 @@ pub fn run_tui(connect: Option<&str>) -> anyhow::Result<()> {
 
     let run_result = (|| -> anyhow::Result<()> {
         while !app.should_quit {
+            app.poll_remote();
             terminal.draw(|frame| app.render(frame))?;
 
             if event::poll(Duration::from_millis(100))? {
@@ -532,5 +685,16 @@ mod tests {
         assert!(lines[0].contains("\"type\":\"audit\""));
         assert!(lines[1].contains("\"type\":\"sth\""));
         let _ = fs::remove_file(&out);
+    }
+
+    #[test]
+    fn tui_parses_daemon_event_frame() {
+        let item = parse_event_frame("EVENT\t77\t2\tSOCK_CONN\t5150\t/dev/tcp/198.51.100.10/443")
+            .expect("valid EVENT frame should parse");
+        assert_eq!(item.event.event_id, 77);
+        assert_eq!(item.event.hook_type, VetoHookType::SocketConnect as u32);
+        assert_eq!(item.hook_label, "SOCK_CONN");
+        assert_eq!(item.event.pid, 5150);
+        assert_eq!(item.target, "/dev/tcp/198.51.100.10/443");
     }
 }

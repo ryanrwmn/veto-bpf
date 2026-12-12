@@ -1,11 +1,13 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 use bytemuck::Zeroable;
 use tracing::info;
-use veto_crypto::{verify_digest, VetoAction, VetoEvent, VETO_TARGET_PATH_LEN};
+use veto_crypto::{verify_digest, VetoAction, VetoEvent, VetoHookType, VETO_TARGET_PATH_LEN};
 use veto_daemon::VetoAuditCoordinator;
 use veto_merkle::verify_inclusion_proof;
 
@@ -29,8 +31,64 @@ pub fn format_event_frame(event: &VetoEvent, hook_label: &str, target: &str) -> 
     )
 }
 
+fn hook_label_for(hook_type: u32) -> &'static str {
+    match hook_type {
+        x if x == VetoHookType::BprmCheck as u32 => "BPRM_EXEC",
+        x if x == VetoHookType::SocketConnect as u32 => "SOCK_CONN",
+        x if x == VetoHookType::FileOpen as u32 => "FILE_OPEN",
+        _ => "UNKNOWN",
+    }
+}
+
+fn target_from_event(event: &VetoEvent) -> String {
+    let nul_pos = event
+        .target_path
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(event.target_path.len());
+    String::from_utf8_lossy(&event.target_path[..nul_pos]).into_owned()
+}
+
+fn build_injected_event(event_id: u64) -> (VetoEvent, &'static str, &'static str) {
+    let (hook, hook_label, target) = match event_id % 4 {
+        1 => (VetoHookType::BprmCheck, "BPRM_EXEC", "/usr/bin/curl"),
+        2 => (VetoHookType::FileOpen, "FILE_OPEN", "/etc/shadow"),
+        3 => (
+            VetoHookType::SocketConnect,
+            "SOCK_CONN",
+            "/dev/tcp/198.51.100.10/443",
+        ),
+        _ => (
+            VetoHookType::FileOpen,
+            "FILE_OPEN",
+            "/home/agent/.ssh/id_ed25519",
+        ),
+    };
+
+    let mut ev = VetoEvent::zeroed();
+    ev.event_id = event_id;
+    ev.pid = 4242 + (event_id as u32);
+    ev.tid = ev.pid;
+    ev.uid = 1000;
+    ev.gid = 1000;
+    ev.hook_type = hook as u32;
+    let bytes = target.as_bytes();
+    let copy_len = bytes.len().min(VETO_TARGET_PATH_LEN - 1);
+    ev.target_path[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    (ev, hook_label, target)
+}
+
 pub fn handle_ipc_line(line: &str, coordinator: &mut VetoAuditCoordinator) -> String {
     let parts: Vec<&str> = line.trim_end_matches(&['\r', '\n'][..]).split('\t').collect();
+
+    if parts.len() == 2 && parts[0] == "INJECT" {
+        let Ok(event_id) = parts[1].parse::<u64>() else {
+            return "ERR\tinvalid_event_id".to_string();
+        };
+        let (ev, hook_label, target) = build_injected_event(event_id);
+        return format_event_frame(&ev, hook_label, target);
+    }
+
     if parts.len() != 6 || parts[0] != "DECIDE" {
         return "ERR\tinvalid_frame".to_string();
     }
@@ -110,24 +168,49 @@ pub fn handle_ipc_line(line: &str, coordinator: &mut VetoAuditCoordinator) -> St
     )
 }
 
-fn handle_client(mut stream: UnixStream, coordinator: &mut VetoAuditCoordinator) -> anyhow::Result<()> {
+fn handle_client(
+    mut stream: UnixStream,
+    coordinator: &mut VetoAuditCoordinator,
+    event_rx: Option<&Receiver<VetoEvent>>,
+) -> anyhow::Result<()> {
     let hello = format_hello(coordinator);
     writeln!(stream, "{hello}")?;
     stream.flush()?;
 
     let reader_stream = stream.try_clone()?;
+    reader_stream.set_read_timeout(Some(Duration::from_millis(50)))?;
     let mut reader = BufReader::new(reader_stream);
     let mut line = String::new();
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
+        if let Some(rx) = event_rx {
+            while let Ok(ev) = rx.try_recv() {
+                let label = hook_label_for(ev.hook_type);
+                let target = target_from_event(&ev);
+                let frame = format_event_frame(&ev, label, &target);
+                writeln!(stream, "{frame}")?;
+                stream.flush()?;
+            }
         }
-        let resp = handle_ipc_line(&line, coordinator);
-        writeln!(stream, "{resp}")?;
-        stream.flush()?;
+
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if !line.ends_with('\n') {
+                    continue;
+                }
+                let resp = handle_ipc_line(&line, coordinator);
+                line.clear();
+                writeln!(stream, "{resp}")?;
+                stream.flush()?;
+            }
+            Err(err)
+                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
     Ok(())
 }
@@ -135,6 +218,14 @@ fn handle_client(mut stream: UnixStream, coordinator: &mut VetoAuditCoordinator)
 pub fn serve_unix_socket(
     sock_path: &Path,
     coordinator: &mut VetoAuditCoordinator,
+) -> anyhow::Result<()> {
+    serve_unix_socket_with_events(sock_path, coordinator, None)
+}
+
+pub fn serve_unix_socket_with_events(
+    sock_path: &Path,
+    coordinator: &mut VetoAuditCoordinator,
+    event_rx: Option<&Receiver<VetoEvent>>,
 ) -> anyhow::Result<()> {
     if sock_path.exists() {
         let _ = fs::remove_file(sock_path);
@@ -146,7 +237,7 @@ pub fn serve_unix_socket(
         match incoming {
             Ok(stream) => {
                 info!("veto-cli TUI client connected");
-                if let Err(err) = handle_client(stream, coordinator) {
+                if let Err(err) = handle_client(stream, coordinator, event_rx) {
                     info!("ipc client session ended: {err}");
                 }
             }
@@ -202,6 +293,12 @@ mod tests {
         assert_eq!(fields2[0], "ATTESTED");
         assert_eq!(fields2[3], "DENY");
         assert_eq!(fields2[8], "2");
+
+        let inject_resp = handle_ipc_line("INJECT\t3", &mut coord);
+        assert_eq!(
+            inject_resp,
+            "EVENT\t3\t2\tSOCK_CONN\t4245\t/dev/tcp/198.51.100.10/443"
+        );
 
         let mut ev = VetoEvent::zeroed();
         ev.event_id = 77;
