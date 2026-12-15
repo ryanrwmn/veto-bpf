@@ -24,7 +24,7 @@ pub mod kernel {
 
     pub struct KernelTransport {
         pub ebpf: Ebpf,
-        pub links: Vec<aya::programs::links::Link>,
+        pub links: Vec<aya::programs::lsm::LsmLink>,
     }
 
     impl KernelTransport {
@@ -47,7 +47,7 @@ pub mod kernel {
                         let owned_link = lsm
                             .take_link(link_id)
                             .with_context(|| format!("failed to take LSM link for {hook}"))?;
-                        links.push(owned_link.into());
+                        links.push(owned_link);
                     }
                 }
             }
