@@ -24,6 +24,7 @@ pub mod kernel {
 
     pub struct KernelTransport {
         pub ebpf: Ebpf,
+        #[allow(dead_code)]
         pub links: Vec<aya::programs::lsm::LsmLink>,
     }
 
