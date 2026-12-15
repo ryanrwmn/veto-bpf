@@ -11,7 +11,7 @@ use veto_daemon::{DaemonPolicyConfig, PolicyEngine, VetoAuditCoordinator};
 fn try_init_ebpf_transport(
     ebpf_obj_path: Option<&str>,
     coordinator: &mut VetoAuditCoordinator,
-) {
+) -> Option<ebpf_loader::kernel::KernelTransport> {
     use bytemuck::Zeroable;
     use veto_crypto::{VetoAction, VetoEvent, VetoVerdict, VetoVerdictKey};
     use veto_merkle::Digest32;
@@ -68,6 +68,7 @@ fn try_init_ebpf_transport(
                         "loaded ebpf object {} (ringbuf={}, drained={}, process_ok={}, verdicts_map={}, cgroup_registered={})",
                         path, ring_ok, drained_count, proc_ok, write_ok, cgroup_registered
                     );
+                    return Some(transport);
                 }
                 Err(err) => {
                     info!("ebpf object {} load skipped/failed: {}", path, err);
@@ -78,6 +79,7 @@ fn try_init_ebpf_transport(
             }
         }
     }
+    None
 }
 
 #[cfg(feature = "ebpf")]
@@ -152,10 +154,10 @@ async fn main() -> anyhow::Result<()> {
     let mut coordinator = VetoAuditCoordinator::new(pk, sk, policy, true);
 
     #[cfg(feature = "ebpf")]
-    {
+    let _ebpf_transport = {
         let ebpf_path = parse_ebpf_obj_arg();
-        try_init_ebpf_transport(ebpf_path.as_deref(), &mut coordinator);
-    }
+        try_init_ebpf_transport(ebpf_path.as_deref(), &mut coordinator)
+    };
     info!(
         "veto-daemon ready with SLH-DSA-SHA2-128s pubkey prefix {:02x}{:02x}{:02x}{:02x}",
         coordinator.public_key().as_bytes()[0],
