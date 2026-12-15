@@ -26,3 +26,10 @@ veto-audit.jsonl
 bpf/include/vmlinux.h
 bpf/build/
 vm-harness/
+
+# Local build, VM harness, and runtime audit outputs
+bpf/build/
+bpf/include/vmlinux.h
+veto-audit.jsonl
+vm-harness/guest-lib/
+vm-harness/*.cpio.gz
