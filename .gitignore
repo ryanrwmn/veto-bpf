@@ -22,3 +22,14 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+veto-audit.jsonl
+bpf/include/vmlinux.h
+bpf/build/
+vm-harness/
+
+# Local build, VM harness, and runtime audit outputs
+bpf/build/
+bpf/include/vmlinux.h
+veto-audit.jsonl
+vm-harness/guest-lib/
+vm-harness/*.cpio.gz

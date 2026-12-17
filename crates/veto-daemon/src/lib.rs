@@ -29,9 +29,7 @@ impl PolicyEngine {
         if self.denied_paths.contains(target) {
             return (VetoAction::Deny, 1001);
         }
-        if self.hitl_required_hooks.contains(&event.hook_type)
-            && event.hook_type == VetoHookType::BprmCheck as u32
-        {
+        if self.hitl_required_hooks.contains(&event.hook_type) {
             return (VetoAction::RequireHitl, 2001);
         }
         (VetoAction::Allow, 0)
@@ -214,12 +212,32 @@ mod tests {
         assert_eq!(rec2.sth.tree_size, 2);
         assert!(verify_digest(&pk, &rec2.signing_digest, &rec2.signature));
     }
+
+    #[test]
+    fn policy_engine_requires_hitl_for_socket_connect_and_file_open() {
+        let mut engine = PolicyEngine::default();
+        engine.hitl_required_hooks.insert(VetoHookType::SocketConnect as u32);
+        engine.hitl_required_hooks.insert(VetoHookType::FileOpen as u32);
+
+        let ev_sock = make_event(10, VetoHookType::SocketConnect, "/var/log/syslog");
+        assert_eq!(engine.evaluate(&ev_sock).0, VetoAction::RequireHitl);
+
+        let ev_file = make_event(11, VetoHookType::FileOpen, "/var/log/syslog");
+        assert_eq!(engine.evaluate(&ev_file).0, VetoAction::RequireHitl);
+    }
+
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct DaemonPolicyConfig {
+    #[serde(default)]
     pub denied_paths: Vec<String>,
+    #[serde(default)]
     pub hitl_bprm_check: bool,
+    #[serde(default)]
+    pub hitl_socket_connect: bool,
+    #[serde(default)]
+    pub hitl_file_open: bool,
 }
 
 impl DaemonPolicyConfig {
@@ -234,6 +252,16 @@ impl DaemonPolicyConfig {
         }
         if self.hitl_bprm_check {
             engine.hitl_required_hooks.insert(VetoHookType::BprmCheck as u32);
+        }
+        if self.hitl_socket_connect {
+            engine
+                .hitl_required_hooks
+                .insert(VetoHookType::SocketConnect as u32);
+        }
+        if self.hitl_file_open {
+            engine
+                .hitl_required_hooks
+                .insert(VetoHookType::FileOpen as u32);
         }
         engine
     }
@@ -253,5 +281,20 @@ hitl_bprm_check = true
         let engine = cfg.into_policy_engine();
         assert!(engine.denied_paths.contains("/etc/shadow"));
         assert!(engine.hitl_required_hooks.contains(&(VetoHookType::BprmCheck as u32)));
+    }
+
+    #[test]
+    fn parses_all_hitl_hook_flags_from_toml() {
+        let raw = r#"
+denied_paths = ["/etc/shadow"]
+hitl_bprm_check = true
+hitl_socket_connect = true
+hitl_file_open = true
+"#;
+        let cfg = DaemonPolicyConfig::from_toml_str(raw).expect("valid full TOML config");
+        let engine = cfg.into_policy_engine();
+        assert!(engine.hitl_required_hooks.contains(&(VetoHookType::BprmCheck as u32)));
+        assert!(engine.hitl_required_hooks.contains(&(VetoHookType::SocketConnect as u32)));
+        assert!(engine.hitl_required_hooks.contains(&(VetoHookType::FileOpen as u32)));
     }
 }

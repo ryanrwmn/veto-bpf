@@ -1,3 +1,6 @@
+mod tui;
+mod verify;
+
 use bytemuck::Zeroable;
 use clap::{Parser, Subcommand, ValueEnum};
 use veto_crypto::{
@@ -69,9 +72,20 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Launch interactive ratatui HITL gatekeeper and RFC 6962 Merkle audit TUI
+    Tui {
+        /// Connect to a running veto-daemon Unix socket (e.g. /tmp/veto-bpf.sock)
+        #[arg(long)]
+        connect: Option<String>,
+    },
+    /// Verify an exported JSONL audit bundle and its final RFC 6962 STH checkpoint
+    VerifyAudit {
+        /// Path to exported JSONL file (e.g. veto-audit.jsonl)
+        path: std::path::PathBuf,
+    },
 }
 
-fn build_sample_event(event_id: u64, hook: VetoHookType, target: &str) -> VetoEvent {
+pub(crate) fn build_sample_event(event_id: u64, hook: VetoHookType, target: &str) -> VetoEvent {
     let mut ev = VetoEvent::zeroed();
     ev.event_id = event_id;
     ev.pid = 4242 + event_id as u32;
@@ -222,6 +236,12 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
             }
+        }
+        Commands::Tui { connect } => {
+            tui::run_tui(connect.as_deref())?;
+        }
+        Commands::VerifyAudit { path } => {
+            verify::run_verify_audit(&path)?;
         }
     }
 

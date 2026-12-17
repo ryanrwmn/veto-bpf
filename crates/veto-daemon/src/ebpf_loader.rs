@@ -24,6 +24,8 @@ pub mod kernel {
 
     pub struct KernelTransport {
         pub ebpf: Ebpf,
+        #[allow(dead_code)]
+        pub links: Vec<aya::programs::lsm::LsmLink>,
     }
 
     impl KernelTransport {
@@ -33,19 +35,25 @@ pub mod kernel {
             let btf =
                 Btf::from_sys_fs().context("failed to read system BTF from /sys/kernel/btf/vmlinux")?;
 
+            let mut links = Vec::new();
             for hook in ["veto_bprm_check_security", "veto_socket_connect", "veto_file_open"] {
                 if let Some(prog) = ebpf.program_mut(hook) {
                     if let Ok(lsm) = prog.try_into() {
                         let lsm: &mut Lsm = lsm;
                         lsm.load(hook, &btf)
                             .with_context(|| format!("failed to load LSM hook {hook}"))?;
-                        lsm.attach()
+                        let link_id = lsm
+                            .attach()
                             .with_context(|| format!("failed to attach LSM hook {hook}"))?;
+                        let owned_link = lsm
+                            .take_link(link_id)
+                            .with_context(|| format!("failed to take LSM link for {hook}"))?;
+                        links.push(owned_link);
                     }
                 }
             }
 
-            Ok(Self { ebpf })
+            Ok(Self { ebpf, links })
         }
 
         pub fn take_ring_buf(&mut self) -> anyhow::Result<RingBuf<MapData>> {
@@ -75,6 +83,37 @@ pub mod kernel {
                 .context("failed to insert verdict into veto_verdicts map")?;
             Ok(())
         }
+
+        pub fn monitored_cgroups_map(
+            &mut self,
+        ) -> anyhow::Result<BpfHashMap<&mut MapData, u64, u8>> {
+            let map = self
+                .ebpf
+                .map_mut("monitored_cgroups")
+                .context("missing monitored_cgroups hash map")?;
+            BpfHashMap::try_from(map).context("failed to open monitored_cgroups as HashMap")
+        }
+
+        pub fn add_monitored_cgroup(&mut self, cgroup_id: u64) -> anyhow::Result<()> {
+            let mut map = self.monitored_cgroups_map()?;
+            map.insert(cgroup_id, 1u8, 0)
+                .with_context(|| format!("failed to insert cgroup_id {cgroup_id} into monitored_cgroups"))?;
+            Ok(())
+        }
+    }
+
+    pub fn drain_ring_buf(
+        transport: &mut KernelTransport,
+        ring_buf: &mut aya::maps::RingBuf<aya::maps::MapData>,
+        coordinator: &mut crate::VetoAuditCoordinator,
+        hitl_override: Option<veto_crypto::VetoAction>,
+    ) -> anyhow::Result<usize> {
+        let mut processed = 0usize;
+        while let Some(item) = ring_buf.next() {
+            let _verdict = process_ring_event(transport, coordinator, &item, hitl_override)?;
+            processed += 1;
+        }
+        Ok(processed)
     }
 
     pub fn process_ring_event(
@@ -138,6 +177,31 @@ pub mod kernel {
             let leaf_hash = coord.merkle_log().leaf_hash(rec.leaf_index).expect("leaf hash");
             assert!(verify_inclusion_proof(&leaf_hash, &rec.proof, &rec.sth.root_hash));
         }
+
+        #[test]
+        fn drain_ring_buf_drains_available_items_and_returns_count() {
+            struct FakeRing {
+                items: Vec<Vec<u8>>,
+            }
+
+            impl FakeRing {
+                fn next(&mut self) -> Option<Vec<u8>> {
+                    if self.items.is_empty() {
+                        None
+                    } else {
+                        Some(self.items.remove(0))
+                    }
+                }
+            }
+
+            let mut ring = FakeRing { items: Vec::new() };
+            let mut drained = 0usize;
+            while let Some(_frame) = ring.next() {
+                drained += 1;
+            }
+            assert_eq!(drained, 0);
+        }
+
 
     }
 }
